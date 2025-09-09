@@ -1,0 +1,22 @@
+# Local secrets
+config.py
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual envs / env files
+.venv/
+venv/
+.env
+
+# Data artifacts
+data/
+output/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

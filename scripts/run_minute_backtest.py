@@ -35,7 +35,8 @@ def parse_args():
     ap.add_argument("--fees-bps", type=float, default=1.0)
     ap.add_argument("--out", default="output_intraday")
     ap.add_argument("--plot-symbol", default="BTCUSDT")
-    ap.add_argument("--plot-trades", action="store_true", help="When single-run, overlay entry/exit markers and save trades plot")
+    ap.add_argument("--plot-trades", action="store_true", help="[Deprecated] Use --plot-kind trades/both/none/intraday")
+    ap.add_argument("--plot-kind", choices=["both","trades","intraday","none"], default="both", help="Which figure(s) to save in single-run mode")
     ap.add_argument("--hold-grid", default=None, help="Comma list of hold minutes, e.g. 5,10,15,20,25,30,45,60")
     ap.add_argument("--threshold-grid", default=None, help="Comma list of thresholds (USD), e.g. 3000,5000,8000,10000")
     ap.add_argument("--metric", default="cum_return", choices=["cum_return", "sharpe", "max_drawdown", "win_rate"], help="Metric to plot on heatmap when both grids are provided")
@@ -278,6 +279,7 @@ def main():
             only_long=args.only_long,
             only_short=args.only_short,
         )
+        weights_var = weights
         stats = {
             "cum_return": float((1 + port_ret).prod() - 1),
             "sharpe": float(emp.sharpe_ratio(port_ret)),
@@ -306,25 +308,35 @@ def main():
             sym = syms[0]
             sub = df.xs(sym, level="symbol").copy()
 
-        fig, ax1 = plt.subplots(figsize=(12,5))
-        ax1.plot(sub.index, sub["close"], color="b", label=f"{sym} close")
-        ax2 = ax1.twinx()
-        ax2.bar(sub.index, sub["net_flow_usd"], color="orange", alpha=0.3, label="net_flow_usd")
-        ax1.set_title(f"{sym} close & net orderflow (1m)")
-        ax1.legend(loc="upper left")
-        ax2.legend(loc="upper right")
-        fig.tight_layout()
-        intraday_path = os.path.join(args.out, f"intraday_{sym}.png")
-        fig.savefig(intraday_path)
-        plt.close(fig)
+        # Determine plot kind (back-compat: --plot-trades implies both if plot_kind not set)
+        plot_kind = args.plot_kind
+        if args.plot_trades and plot_kind == 'both':
+            plot_kind = 'both'
 
-        if args.plot_trades and 'weights' in locals():
+        intraday_path = None
+        trades_path = None
+
+        if plot_kind in ('both','intraday'):
+            fig, ax1 = plt.subplots(figsize=(12,5))
+            ax1.plot(sub.index, sub["close"], color="b", label=f"{sym} close")
+            ax2 = ax1.twinx()
+            ax2.bar(sub.index, sub["net_flow_usd"], color="orange", alpha=0.3, label="net_flow_usd")
+            ax1.set_title(f"{sym} close & net orderflow (1m)")
+            ax1.legend(loc="upper left")
+            ax2.legend(loc="upper right")
+            fig.tight_layout()
+            intraday_path = os.path.join(args.out, f"intraday_{sym}.png")
+            fig.savefig(intraday_path)
+            plt.close(fig)
+
+        if plot_kind in ('both','trades') and 'weights_var' in locals() and weights_var is not None:
             trades_path = os.path.join(args.out, f"trades_{sym}.png")
-            plot_trades_intraday(df, weights, sym, trades_path)
+            plot_trades_intraday(df, weights_var, sym, trades_path)
             plt.close('all')
         # Print the saved paths for visibility
-        print(f"Saved intraday plot: {intraday_path}")
-        if args.plot_trades and 'weights' in locals():
+        if intraday_path:
+            print(f"Saved intraday plot: {intraday_path}")
+        if trades_path:
             print(f"Saved trades plot: {trades_path}")
     except Exception as e:
         print(f"Plotting failed: {e}")

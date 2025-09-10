@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Iterable, Optional, Tuple
+import os
 import pandas as pd
 import numpy as np
 

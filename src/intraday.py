@@ -196,7 +196,14 @@ def run_minute_backtest(
     return port_ret_after, weights
 
 
-def plot_trades_intraday(df: pd.DataFrame, weights: pd.DataFrame, symbol: str, out_path: Optional[str] = None):
+def plot_trades_intraday(
+    df: pd.DataFrame,
+    weights: pd.DataFrame,
+    symbol: str,
+    out_path: Optional[str] = None,
+    price_alpha: float = 0.9,
+    marker_size: int = 80,
+):
     """
     Plot close price with entry/exit markers based on positions for a single symbol.
     - Entry long: green '^'
@@ -214,10 +221,10 @@ def plot_trades_intraday(df: pd.DataFrame, weights: pd.DataFrame, symbol: str, o
     exit_flat = changes & (pos == 0)
 
     fig, ax = plt.subplots(figsize=(12, 5))
-    ax.plot(close.index, close.values, color="b", label=f"{symbol} close")
-    ax.scatter(close.index[long_in], close[long_in], marker='^', color='g', label='Long entry')
-    ax.scatter(close.index[short_in], close[short_in], marker='v', color='r', label='Short entry')
-    ax.scatter(close.index[exit_flat], close[exit_flat], marker='x', color='k', label='Exit')
+    ax.plot(close.index, close.values, color="b", alpha=price_alpha, label=f"{symbol} close")
+    ax.scatter(close.index[long_in], close[long_in], marker='^', s=marker_size, color='g', edgecolors='k', linewidths=0.5, label='Long entry')
+    ax.scatter(close.index[short_in], close[short_in], marker='v', s=marker_size, color='r', edgecolors='k', linewidths=0.5, label='Short entry')
+    ax.scatter(close.index[exit_flat], close[exit_flat], marker='x', s=marker_size*0.6, color='k', linewidths=1.0, label='Exit')
     ax.set_title(f"{symbol} trades (1m)")
     ax.legend()
     fig.tight_layout()

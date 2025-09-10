@@ -6,6 +6,12 @@ import pandas as pd
 
 from influxdb_client import InfluxDBClient
 from influxdb_client.client.write_api import SYNCHRONOUS
+import warnings
+try:
+    from influxdb_client.client.warnings import MissingPivotFunction
+    warnings.simplefilter("ignore", MissingPivotFunction)
+except Exception:
+    pass
 
 from .config import InfluxConfig
 
@@ -69,4 +75,3 @@ class InfluxConnector:
         """
         df = self.query_df(flux)
         return df
-

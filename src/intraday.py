@@ -34,6 +34,8 @@ def build_minute_orderflow(
     stop: str,
     symbols: Iterable[str],
     measurement: str = "force_orders",
+    include_market: bool = True,
+    leader_symbols: Tuple[str, ...] = ("BTCUSDT", "ETHUSDT"),
 ) -> pd.DataFrame:
     """
     Build 1-minute aggregated order-flow dataset:
@@ -67,7 +69,7 @@ def build_minute_orderflow(
     df["price"] = pd.to_numeric(price, errors="coerce")
 
     # Minute bucket
-    df["minute"] = df["ts"].dt.floor("T")
+    df["minute"] = df["ts"].dt.floor("min")
 
     g = df.groupby(["minute", "symbol"], as_index=False)
     agg = g.agg({"signed_usd": "sum", "price": "last"}).rename(columns={"signed_usd": "net_flow_usd", "price": "close"})
@@ -78,6 +80,27 @@ def build_minute_orderflow(
     ret = close.pct_change().stack().rename("ret_1m")
     out = agg.join(ret, how="left")
     out.index = out.index.set_names(["ts", "symbol"])  # rename index level
+
+    # Market-wide liquidation counts and change
+    if include_market:
+        try:
+            raw_mkt = ic.fetch_force_orders(start=start, stop=stop, measurement=measurement, symbols=None)
+            m = raw_mkt.reset_index()
+        except Exception:
+            m = df.copy()
+        m["ts"] = pd.to_datetime(m.get("_time", m.get("ts")), utc=True)
+        m["minute"] = m["ts"].dt.floor("min")
+        mkt_cnt = m.groupby("minute").size().rename("mkt_liq_cnt").sort_index()
+        mkt_chg = mkt_cnt.pct_change().rename("mkt_liq_cnt_chg")
+        out = out.join(mkt_cnt, on="ts").join(mkt_chg, on="ts")
+
+    # Leader alignment (BTC/ETH combined)
+    if leader_symbols:
+        leader = out.reset_index().query("symbol in @leader_symbols").groupby("ts")["net_flow_usd"].sum().rename("leader_net_flow_usd")
+        out = out.join(leader, on="ts")
+        leaders_sign = np.sign(out["leader_net_flow_usd"].fillna(0.0))
+        sym_sign = np.sign(out["net_flow_usd"].fillna(0.0))
+        out["leader_align"] = (leaders_sign * sym_sign) > 0
     return out
 
 
@@ -87,6 +110,14 @@ def run_minute_backtest(
     fees_bps: float = 1.0,
     hold_minutes: int = 1,
     contrarian: bool = False,
+    use_factor2: bool = False,
+    ret_abs_threshold: float = 0.008,
+    ret_direction: str = "abs",  # one of: abs, up, down
+    use_factor3: bool = False,
+    mkt_drop_threshold: float = 0.3,
+    use_factor4: bool = False,
+    only_long: bool = False,
+    only_short: bool = False,
 ) -> tuple[pd.Series, pd.DataFrame]:
     """
     Simple intraday one-period horizon backtest:
@@ -96,13 +127,16 @@ def run_minute_backtest(
     """
     sig = (df["net_flow_usd"].unstack("symbol").fillna(0.0))
     if contrarian:
-        # net_flow > thr -> SHORT, net_flow < -thr -> LONG
-        long = (sig < -threshold_usd).astype(int)
-        short = (sig > threshold_usd).astype(int)
+        long_mat = (sig < -threshold_usd).astype(int)
+        short_mat = (sig > threshold_usd).astype(int)
     else:
-        long = (sig > threshold_usd).astype(int)
-        short = (sig < -threshold_usd).astype(int)
-    raw_sig = (long - short).astype(int)
+        long_mat = (sig > threshold_usd).astype(int)
+        short_mat = (sig < -threshold_usd).astype(int)
+    if only_long:
+        short_mat[:] = 0
+    if only_short:
+        long_mat[:] = 0
+    raw_sig = (long_mat - short_mat).astype(int)
 
     # Build per-symbol positions with holding window
     idx = raw_sig.index
@@ -126,6 +160,27 @@ def run_minute_backtest(
                     p = 0
             pos.iat[i, pos.columns.get_loc(c)] = p
 
+    # Optional filters as trade mask
+    mask = pd.DataFrame(True, index=idx, columns=cols)
+    if use_factor2 and "ret_1m" in df.columns:
+        r = df["ret_1m"].unstack("symbol").reindex(index=idx, columns=cols).fillna(0.0)
+        if ret_direction == "up":
+            cond = r >= ret_abs_threshold
+        elif ret_direction == "down":
+            cond = r <= -abs(ret_abs_threshold)
+        else:  # abs
+            cond = r.abs() >= ret_abs_threshold
+        mask &= cond
+    if use_factor3 and "mkt_liq_cnt_chg" in df.columns:
+        chg = df["mkt_liq_cnt_chg"].reindex(idx).fillna(0.0)
+        sudden = (chg <= -abs(mkt_drop_threshold))
+        mask &= pd.DataFrame({c: sudden.values for c in cols}, index=idx)
+    if use_factor4 and "leader_align" in df.columns:
+        la = df["leader_align"].unstack("symbol").reindex(index=idx, columns=cols).fillna(False)
+        mask &= la
+
+    pos = pos.where(mask, 0)
+
     # Equal-weight across active positions per minute
     weights = pos.div(pos.abs().sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0)
 
@@ -138,3 +193,34 @@ def run_minute_backtest(
     costs = turnover * fees_bps / 1e4
     port_ret_after = port_ret - costs
     return port_ret_after, weights
+
+
+def plot_trades_intraday(df: pd.DataFrame, weights: pd.DataFrame, symbol: str, out_path: Optional[str] = None):
+    """
+    Plot close price with entry/exit markers based on positions for a single symbol.
+    - Entry long: green '^'
+    - Entry short: red 'v'
+    - Exit to flat: black 'x'
+    """
+    import matplotlib.pyplot as plt
+
+    close = df["close"].unstack("symbol")[symbol]
+    w = weights[symbol]
+    pos = np.sign(w).fillna(0.0)
+    changes = pos.ne(pos.shift(1).fillna(0.0))
+    long_in = changes & (pos > 0)
+    short_in = changes & (pos < 0)
+    exit_flat = changes & (pos == 0)
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.plot(close.index, close.values, color="b", label=f"{symbol} close")
+    ax.scatter(close.index[long_in], close[long_in], marker='^', color='g', label='Long entry')
+    ax.scatter(close.index[short_in], close[short_in], marker='v', color='r', label='Short entry')
+    ax.scatter(close.index[exit_flat], close[exit_flat], marker='x', color='k', label='Exit')
+    ax.set_title(f"{symbol} trades (1m)")
+    ax.legend()
+    fig.tight_layout()
+    if out_path:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        fig.savefig(out_path)
+    return fig

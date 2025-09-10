@@ -6,6 +6,17 @@ import sys
 import pandas as pd
 
 from src.config import InfluxConfig
+import warnings
+try:
+    from influxdb_client.client.warnings import MissingPivotFunction
+    warnings.simplefilter("ignore", MissingPivotFunction)
+except Exception:
+    pass
+try:
+    from urllib3.exceptions import NotOpenSSLWarning
+    warnings.simplefilter("ignore", NotOpenSSLWarning)
+except Exception:
+    pass
 from src.influx_client import InfluxConnector
 
 
@@ -57,4 +68,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-

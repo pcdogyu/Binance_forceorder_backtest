@@ -202,7 +202,12 @@ def main():
         except Exception:
             # 回退到百分比方式
             thr_vals = gen_thresholds(args.thr_start, args.thr_end, args.thr_step_pct)
-    thr_grid_str = ",".join(str(int(x)) for x in thr_vals)
+    # Normalize threshold list by selected sign for clearer intent
+    if sign_choice == '-':
+        thr_vals = [-abs(float(x)) for x in thr_vals]
+    elif sign_choice == '+':
+        thr_vals = [abs(float(x)) for x in thr_vals]
+    thr_grid_str = ",".join(str(int(float(x))) for x in thr_vals)
 
     if args.hold_grid is None:
         # 交互式询问持仓分钟最小/最大/间隔

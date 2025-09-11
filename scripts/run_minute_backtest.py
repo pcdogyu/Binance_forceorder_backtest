@@ -151,8 +151,21 @@ def main():
         if plot_df.empty:
             print('No combinations with sufficient active minutes to plot. Raw grid saved to', args.out)
             return
+        # Set display threshold sign per user intent
+        try:
+            thr_abs = plot_df['threshold'].abs()
+            if getattr(args, 'threshold_sign', 'both') == '-':
+                plot_df['thr_disp'] = -thr_abs
+            elif getattr(args, 'threshold_sign', 'both') == '+':
+                plot_df['thr_disp'] = thr_abs
+            else:
+                # both: keep original values
+                plot_df['thr_disp'] = plot_df['threshold']
+        except Exception:
+            plot_df['thr_disp'] = plot_df.get('threshold', 0)
+
         plot_df.to_csv(os.path.join(args.out, 'bt_stats_intraday_heatmap_filtered.csv'), index=False)
-        mat = plot_df.pivot_table(index='threshold', columns='hold_min', values=args.metric, aggfunc='mean')
+        mat = plot_df.pivot_table(index='thr_disp', columns='hold_min', values=args.metric, aggfunc='mean')
         mat = mat.sort_index().sort_index(axis=1)
         import numpy as np
         import matplotlib.pyplot as plt
@@ -259,8 +272,8 @@ def main():
         try:
             if 'sharpe' in plot_df.columns:
                 best = plot_df.sort_values('sharpe', ascending=False).iloc[0]
-                b_thr = float(best['threshold']); b_hm = int(best['hold_min'])
-                thrs_sorted = sorted(plot_df['threshold'].unique())
+                b_thr = float(best.get('thr_disp', best['threshold'])); b_hm = int(best['hold_min'])
+                thrs_sorted = sorted(plot_df.get('thr_disp', plot_df['threshold']).unique())
                 hms_sorted = sorted(plot_df['hold_min'].unique())
                 def neigh(vals, v):
                     if v not in vals:
@@ -274,9 +287,9 @@ def main():
                     return [vals[j] for j in sorted(set(idxs))]
                 thr_neigh = neigh(thrs_sorted, b_thr)
                 hm_neigh = neigh(hms_sorted, b_hm)
-                local = plot_df[plot_df['threshold'].isin(thr_neigh) & plot_df['hold_min'].isin(hm_neigh)].copy()
+                local = plot_df[plot_df['thr_disp'].isin(thr_neigh) & plot_df['hold_min'].isin(hm_neigh)].copy()
                 if not local.empty:
-                    matz = local.pivot_table(index='threshold', columns='hold_min', values='sharpe', aggfunc='mean').sort_index().sort_index(axis=1)
+                    matz = local.pivot_table(index='thr_disp', columns='hold_min', values='sharpe', aggfunc='mean').sort_index().sort_index(axis=1)
                     import numpy as _np
                     import matplotlib.pyplot as _plt
                     from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm
@@ -306,8 +319,8 @@ def main():
                 df_sc = plot_df.copy()
                 df_sc['score'] = df_sc['sharpe'] - 0.5*df_sc['max_drawdown'].abs() + 0.2*df_sc['win_rate']
                 best = df_sc.sort_values('score', ascending=False).iloc[0]
-                b_thr = float(best['threshold']); b_hm = int(best['hold_min'])
-                thrs_sorted = sorted(df_sc['threshold'].unique())
+                b_thr = float(best.get('thr_disp', best['threshold'])); b_hm = int(best['hold_min'])
+                thrs_sorted = sorted(df_sc.get('thr_disp', df_sc['threshold']).unique())
                 hms_sorted = sorted(df_sc['hold_min'].unique())
                 def neigh5(vals, v):
                     # return up to 5 values centered on v (±2), clipped to bounds
@@ -319,9 +332,9 @@ def main():
                     return [vals[j] for j in idxs]
                 thr_neigh = neigh5(thrs_sorted, b_thr)
                 hm_neigh = neigh5(hms_sorted, b_hm)
-                local = plot_df[plot_df['threshold'].isin(thr_neigh) & plot_df['hold_min'].isin(hm_neigh)].copy()
+                local = plot_df[plot_df['thr_disp'].isin(thr_neigh) & plot_df['hold_min'].isin(hm_neigh)].copy()
                 if not local.empty:
-                    mat5 = local.pivot_table(index='threshold', columns='hold_min', values='sharpe', aggfunc='mean').sort_index().sort_index(axis=1)
+                    mat5 = local.pivot_table(index='thr_disp', columns='hold_min', values='sharpe', aggfunc='mean').sort_index().sort_index(axis=1)
                     import numpy as _np
                     import matplotlib.pyplot as _plt
                     from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm

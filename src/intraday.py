@@ -111,6 +111,9 @@ def run_minute_backtest(
     fees_bps: float = 1.0,
     hold_minutes: int = 1,
     contrarian: bool = False,
+    long_liq_action: Optional[str] = None,  # 'long'/'short'/'none'
+    short_liq_action: Optional[str] = None,  # 'long'/'short'/'none'
+    threshold_sign: str = "both",
     use_factor2: bool = False,
     ret_abs_threshold: float = 0.008,
     ret_direction: str = "abs",  # one of: abs, up, down
@@ -127,12 +130,36 @@ def run_minute_backtest(
     Returns (portfolio_return_series, weights_wide)
     """
     sig = (df["net_flow_usd"].unstack("symbol").fillna(0.0))
-    if contrarian:
-        long_mat = (sig < -threshold_usd).astype(int)
-        short_mat = (sig > threshold_usd).astype(int)
+    thr = abs(float(threshold_usd))
+    cond_pos = (sig >= thr).astype(int)   # net_flow >= +thr
+    cond_neg = (sig <= -thr).astype(int)  # net_flow <= -thr
+    # Apply threshold_sign filter
+    if threshold_sign == '+':
+        cond_neg *= 0
+    elif threshold_sign == '-':
+        cond_pos *= 0
+
+    # If explicit mapping provided, override legacy contrarian logic
+    if (long_liq_action is not None) or (short_liq_action is not None):
+        long_mat = pd.DataFrame(0, index=sig.index, columns=sig.columns, dtype=int)
+        short_mat = pd.DataFrame(0, index=sig.index, columns=sig.columns, dtype=int)
+        # '+' side → map via long_liq_action
+        if long_liq_action == 'long':
+            long_mat = long_mat.add(cond_pos, fill_value=0).astype(int)
+        elif long_liq_action == 'short':
+            short_mat = short_mat.add(cond_pos, fill_value=0).astype(int)
+        # '-' side → map via short_liq_action
+        if short_liq_action == 'long':
+            long_mat = long_mat.add(cond_neg, fill_value=0).astype(int)
+        elif short_liq_action == 'short':
+            short_mat = short_mat.add(cond_neg, fill_value=0).astype(int)
     else:
-        long_mat = (sig > threshold_usd).astype(int)
-        short_mat = (sig < -threshold_usd).astype(int)
+        if contrarian:
+            long_mat = cond_neg
+            short_mat = cond_pos
+        else:
+            long_mat = cond_pos
+            short_mat = cond_neg
     if only_long:
         short_mat[:] = 0
     if only_short:

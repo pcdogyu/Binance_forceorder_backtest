@@ -37,9 +37,12 @@ def parse_args():
     ap.add_argument("--plot-symbol", default="BTCUSDT")
     ap.add_argument("--plot-trades", action="store_true", help="[Deprecated] Use --plot-kind trades/both/none/intraday")
     ap.add_argument("--plot-kind", choices=["both","trades","intraday","none"], default="both", help="Which figure(s) to save in single-run mode")
+    ap.add_argument("--price-alpha", type=float, default=0.9, help="Price line alpha (0-1) for plots")
+    ap.add_argument("--marker-size", type=int, default=80, help="Marker size for trade entries/exits")
     ap.add_argument("--hold-grid", default=None, help="Comma list of hold minutes, e.g. 5,10,15,20,25,30,45,60")
     ap.add_argument("--threshold-grid", default=None, help="Comma list of thresholds (USD), e.g. 3000,5000,8000,10000")
     ap.add_argument("--metric", default="cum_return", choices=["cum_return", "sharpe", "max_drawdown", "win_rate"], help="Metric to plot on heatmap when both grids are provided")
+    ap.add_argument("--topk", type=int, default=10, help="Save Top-K parameter rows by sharpe/cum_return/win_rate after grid run")
     ap.add_argument("--color-scheme", default="diverging", choices=["diverging", "retsharpe"], help="diverging: standard colormap; retsharpe: positive return green→blue by Sharpe, negative return red→purple by Sharpe")
     ap.add_argument("--center-zero", action="store_true", help="Center heatmap colormap at 0 (neg=red, pos=green)")
     ap.add_argument("--symmetric-zero", action="store_true", help="When centering at 0, force symmetric range [-max, +max]")
@@ -49,6 +52,10 @@ def parse_args():
     ap.add_argument("--min-active-minutes", type=int, default=1, help="Filter out combos with less than N active minutes before plotting")
     ap.add_argument("--contrarian", action="store_true", help=">thr short, <-thr long")
     ap.add_argument("--progress", action="store_true", help="Print per-combination progress and save partial results")
+    ap.add_argument("--threshold-sign", choices=["+","-","both"], default="both", help="Which side to compare against threshold: '+' => net_flow>=+thr, '-' => net_flow<=-thr, 'both' => both sides")
+    # Explicit liquidation-side mapping (overrides --contrarian when set)
+    ap.add_argument("--on-long-liq", choices=["long","short","none"], default=None, help="Long liquidation (SELL dominant) -> action")
+    ap.add_argument("--on-short-liq", choices=["long","short","none"], default=None, help="Short liquidation (BUY dominant) -> action")
     # Filters/factors
     ap.add_argument("--use-factor2", action="store_true", help="Enable 1m return magnitude filter")
     ap.add_argument("--ret-threshold", type=float, default=0.008, help="Abs 1m return threshold (e.g., 0.008 = 0.8%)")
@@ -106,6 +113,9 @@ def main():
                     fees_bps=args.fees_bps,
                     hold_minutes=hm,
                     contrarian=args.contrarian,
+                    long_liq_action=args.on_long_liq,
+                    short_liq_action=args.on_short_liq,
+                    threshold_sign=args.threshold_sign,
                     use_factor2=args.use_factor2,
                     ret_abs_threshold=args.ret_threshold,
                     ret_direction=args.ret_direction,
@@ -225,6 +235,115 @@ def main():
         # Also save the pivot matrix
         mat.to_csv(os.path.join(args.out, f'heatmap_{args.metric}.csv'))
         print('Saved heatmap and grid metrics to', args.out)
+
+        # --- Auto Top-K export ---
+        try:
+            topk = max(1, int(args.topk))
+            # Use filtered df to avoid no-trade combos
+            df_rank = plot_df.copy()
+            # Composite score: sharpe - 0.5*|max_drawdown| + 0.2*win_rate
+            if {'sharpe','max_drawdown','win_rate'}.issubset(df_rank.columns):
+                import numpy as _np
+                df_rank['score'] = df_rank['sharpe'] - 0.5*df_rank['max_drawdown'].abs() + 0.2*df_rank['win_rate']
+                df_rank.sort_values('score', ascending=False).head(topk).to_csv(os.path.join(args.out, 'top_by_score.csv'), index=False)
+            def save_top(df_src, col, fname):
+                if col in df_src.columns:
+                    df_src.sort_values(col, ascending=False).head(topk).to_csv(os.path.join(args.out, fname), index=False)
+            save_top(df_rank, 'sharpe', 'top_by_sharpe.csv')
+            save_top(df_rank, 'cum_return', 'top_by_cum_return.csv')
+            save_top(df_rank, 'win_rate', 'top_by_win_rate.csv')
+        except Exception as e:
+            print(f"Top-K export failed: {e}")
+
+        # --- 3x3 best-neighborhood plot (by sharpe) ---
+        try:
+            if 'sharpe' in plot_df.columns:
+                best = plot_df.sort_values('sharpe', ascending=False).iloc[0]
+                b_thr = float(best['threshold']); b_hm = int(best['hold_min'])
+                thrs_sorted = sorted(plot_df['threshold'].unique())
+                hms_sorted = sorted(plot_df['hold_min'].unique())
+                def neigh(vals, v):
+                    if v not in vals:
+                        # pick closest
+                        vals_sorted = sorted(vals)
+                        closest = min(vals_sorted, key=lambda x: abs(x - v))
+                        v = closest
+                    i = vals.index(v) if v in vals else sorted(vals).index(v)
+                    # neighbors indices
+                    idxs = [max(0, i-1), i, min(len(vals)-1, i+1)]
+                    return [vals[j] for j in sorted(set(idxs))]
+                thr_neigh = neigh(thrs_sorted, b_thr)
+                hm_neigh = neigh(hms_sorted, b_hm)
+                local = plot_df[plot_df['threshold'].isin(thr_neigh) & plot_df['hold_min'].isin(hm_neigh)].copy()
+                if not local.empty:
+                    matz = local.pivot_table(index='threshold', columns='hold_min', values='sharpe', aggfunc='mean').sort_index().sort_index(axis=1)
+                    import numpy as _np
+                    import matplotlib.pyplot as _plt
+                    from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm
+                    z = _np.array(matz.values, dtype=float)
+                    vmax = float(_np.nanmax(_np.abs(z))) if _np.isfinite(z).any() else 1.0
+                    vmin = -vmax
+                    figz, axz = _plt.subplots(figsize=(8,6))
+                    imz = axz.imshow(z, aspect='auto', origin='lower', cmap='RdYlGn', norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
+                    axz.set_xticks(range(len(matz.columns)))
+                    axz.set_xticklabels(matz.columns, rotation=45, ha='right')
+                    axz.set_yticks(range(len(matz.index)))
+                    axz.set_yticklabels(matz.index)
+                    axz.set_xlabel('hold_min')
+                    axz.set_ylabel('threshold_usd')
+                    axz.set_title('Best neighborhood (3x3) by Sharpe')
+                    figz.colorbar(imz, ax=axz).ax.set_ylabel('sharpe')
+                    figz.tight_layout()
+                    figz.savefig(os.path.join(args.out, 'heatmap_sharpe_best_3x3.png'))
+                    matz.to_csv(os.path.join(args.out, 'heatmap_sharpe_best_3x3.csv'))
+                    _plt.close(figz)
+        except Exception as e:
+            print(f"3x3 best-neighborhood plotting failed: {e}")
+
+        # --- 5x5 best-neighborhood plot using composite score ---
+        try:
+            if {'sharpe','max_drawdown','win_rate'}.issubset(plot_df.columns):
+                df_sc = plot_df.copy()
+                df_sc['score'] = df_sc['sharpe'] - 0.5*df_sc['max_drawdown'].abs() + 0.2*df_sc['win_rate']
+                best = df_sc.sort_values('score', ascending=False).iloc[0]
+                b_thr = float(best['threshold']); b_hm = int(best['hold_min'])
+                thrs_sorted = sorted(df_sc['threshold'].unique())
+                hms_sorted = sorted(df_sc['hold_min'].unique())
+                def neigh5(vals, v):
+                    # return up to 5 values centered on v (±2), clipped to bounds
+                    if v not in vals:
+                        closest = min(vals, key=lambda x: abs(x - v))
+                        v = closest
+                    i = vals.index(v)
+                    idxs = list(range(max(0, i-2), min(len(vals)-1, i+2)+1))
+                    return [vals[j] for j in idxs]
+                thr_neigh = neigh5(thrs_sorted, b_thr)
+                hm_neigh = neigh5(hms_sorted, b_hm)
+                local = plot_df[plot_df['threshold'].isin(thr_neigh) & plot_df['hold_min'].isin(hm_neigh)].copy()
+                if not local.empty:
+                    mat5 = local.pivot_table(index='threshold', columns='hold_min', values='sharpe', aggfunc='mean').sort_index().sort_index(axis=1)
+                    import numpy as _np
+                    import matplotlib.pyplot as _plt
+                    from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm
+                    z = _np.array(mat5.values, dtype=float)
+                    vmax = float(_np.nanmax(_np.abs(z))) if _np.isfinite(z).any() else 1.0
+                    vmin = -vmax
+                    fig5, ax5 = _plt.subplots(figsize=(9,7))
+                    im5 = ax5.imshow(z, aspect='auto', origin='lower', cmap='RdYlGn', norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
+                    ax5.set_xticks(range(len(mat5.columns)))
+                    ax5.set_xticklabels(mat5.columns, rotation=45, ha='right')
+                    ax5.set_yticks(range(len(mat5.index)))
+                    ax5.set_yticklabels(mat5.index)
+                    ax5.set_xlabel('hold_min')
+                    ax5.set_ylabel('threshold_usd')
+                    ax5.set_title('Best neighborhood (5x5) by Score (sharpe - 0.5*|dd| + 0.2*win)')
+                    fig5.colorbar(im5, ax=ax5).ax.set_ylabel('sharpe')
+                    fig5.tight_layout()
+                    fig5.savefig(os.path.join(args.out, 'heatmap_sharpe_best_5x5.png'))
+                    mat5.to_csv(os.path.join(args.out, 'heatmap_sharpe_best_5x5.csv'))
+                    _plt.close(fig5)
+        except Exception as e:
+            print(f"5x5 best-neighborhood plotting failed: {e}")
     elif args.hold_grid:
         grid = _parse_list(args.hold_grid, int)
         rows = []
@@ -236,6 +355,9 @@ def main():
                 fees_bps=args.fees_bps,
                 hold_minutes=hm,
                 contrarian=args.contrarian,
+                long_liq_action=args.on_long_liq,
+                short_liq_action=args.on_short_liq,
+                threshold_sign=args.threshold_sign,
                 use_factor2=args.use_factor2,
                 ret_abs_threshold=args.ret_threshold,
                 ret_direction=args.ret_direction,
@@ -270,6 +392,9 @@ def main():
             fees_bps=args.fees_bps,
             hold_minutes=args.hold_min,
             contrarian=args.contrarian,
+            long_liq_action=args.on_long_liq,
+            short_liq_action=args.on_short_liq,
+            threshold_sign=args.threshold_sign,
             use_factor2=args.use_factor2,
             ret_abs_threshold=args.ret_threshold,
             ret_direction=args.ret_direction,
@@ -318,7 +443,7 @@ def main():
 
         if plot_kind in ('both','intraday'):
             fig, ax1 = plt.subplots(figsize=(12,5))
-            ax1.plot(sub.index, sub["close"], color="b", label=f"{sym} close")
+            ax1.plot(sub.index, sub["close"], color="b", alpha=max(0.0, min(1.0, args.price_alpha)), label=f"{sym} close")
             ax2 = ax1.twinx()
             ax2.bar(sub.index, sub["net_flow_usd"], color="orange", alpha=0.3, label="net_flow_usd")
             ax1.set_title(f"{sym} close & net orderflow (1m)")
@@ -331,7 +456,7 @@ def main():
 
         if plot_kind in ('both','trades') and 'weights_var' in locals() and weights_var is not None:
             trades_path = os.path.join(args.out, f"trades_{sym}.png")
-            plot_trades_intraday(df, weights_var, sym, trades_path)
+            plot_trades_intraday(df, weights_var, sym, trades_path, price_alpha=max(0.0, min(1.0, args.price_alpha)), marker_size=max(1, args.marker_size))
             plt.close('all')
         # Print the saved paths for visibility
         if intraday_path:

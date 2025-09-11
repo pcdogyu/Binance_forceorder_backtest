@@ -15,6 +15,7 @@ venv/
 # Data artifacts
 data/
 output/
+output_*/
 
 # OS / editor
 .DS_Store

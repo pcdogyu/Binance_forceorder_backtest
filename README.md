@@ -9,6 +9,18 @@
   - 因子4：BTC/ETH 方向对小币种的引导。
 - 支持 Alphalens（因子分层分析）与 PyFolio/empyrical（绩效指标）。
 - 提供：日频简易回测、分钟级订单流回测（净流阈值触发）、交易点位图、二维参数热力图。
+- 关键口径（分钟频）：
+  - 净爆仓（净流）定义：`net_flow_usd = BUY − SELL`（BUY=空单爆仓为正，SELL=多单爆仓为负）。
+  - 阈值方向：
+    - `--threshold-sign +`（空单爆仓/BUY 主导）：仅使用 `net_flow_usd > 0` 的样本，触发条件 `net_flow_usd ≥ |thr|`。
+    - `--threshold-sign -`（多单爆仓/SELL 主导）：仅使用 `net_flow_usd < 0` 的样本，触发条件 `|net_flow_usd| ≥ |thr|`（等价 `≤ -|thr|`）。
+    - `both`：默认展开为 4 种组合（BUY 开多/开空，SELL 开多/开空）分别回测与出图。
+  - 热图 Y 轴：
+    - SELL 侧（`-`）：Y 轴显示“正阈值”，自下而上递增（1000, 2000, …）。
+    - BUY 侧（`+`）：Y 轴显示“负阈值”，自上而下递减（-1000, -2000, …）。
+  - 热图（Sharpe 配色）：Sharpe>0 用绿→蓝渐变，Sharpe<0 用红→紫渐变。
+  - 输出命名：目录 `output_<coin>_<侧别>_<动作>_<YYYYMMDD_HHMM>`；所有 CSV/PNG 文件名均带同样的 tag，易于对照。
+  - 运行心跳：长任务期间每分钟打印一次进度心跳（可重复上一条），避免“卡住”错觉。
 
 ## 项目结构
 - `src/config.py`：连接与运行时配置（优先读取根目录 `config.py`，否则读环境变量）。
@@ -19,6 +31,7 @@
 - `src/alphanalysis.py`：Alphalens 输入准备与报告生成。
 - `src/backtest.py`：日频简易回测与交易点位图。
 - `src/intraday.py`：分钟级订单流聚合与回测（净流阈值、持仓周期、手续费）。
+- `scripts/export_last15m_flow.py`：导出最近 N 分钟的 BUY/SELL/净额分钟表（默认最近 60 分钟，支持位置参数分钟数，CSV 索引可输出为 `Asia/Shanghai`）。
 - `scripts/build_dataset.py`：构建日频数据集（导出 parquet）。
 - `scripts/run_analysis.py`：因子计算 + Alphalens 报告。
 - `scripts/run_backtest.py`：日频回测与图表输出。
@@ -96,14 +109,13 @@ python scripts/run_backtest.py \
   - 不对称阈值：`--long-liq-threshold 50000 --short-liq-threshold -5000`（空侧阈值为负可触发 `< -5000` 规则）。
 
 ## 分钟级订单流回测
-- 聚合逻辑：
-  - 按 1 分钟聚合订单流，计算 `net_flow_usd = 买单金额合计 − 卖单金额合计`。
-  - 价格取每分钟的 `avg_price` 或 `price` 的末值，计算 `ret_1m`。
-- 信号与执行：
-  - 顺势（默认）：`net_flow_usd > 阈值` 开多，`net_flow_usd < -阈值` 开空。
-  - 逆势：加 `--contrarian`（`> 阈值` 开空，`< -阈值` 开多）。
-  - 信号滞后 1 分钟生效，持有 `hold_minutes` 分钟（到期前保持）。
-  - 手续费：按权重变动计费，`--fees-bps`（如 5 表示 0.05%）。
+### 聚合与信号
+- 1 分钟聚合，净爆仓 `net_flow_usd = BUY − SELL`；价格选 `avg_price/price` 的分钟末值，得到 `ret_1m`。
+- 方向与阈值：
+  - `--threshold-sign +`（空单爆仓/BUY 主导）：仅用 `net_flow_usd>0`，触发 `net_flow_usd ≥ |thr|`。
+  - `--threshold-sign -`（多单爆仓/SELL 主导）：仅用 `net_flow_usd<0`，触发 `|net_flow_usd| ≥ |thr|`。
+  - `both`：默认展开为 4 组动作（BUY 开多/开空、SELL 开多/开空）分别回测。
+- 执行与成本：信号滞后 1 分钟生效，持有 `hold_minutes` 分钟；权重变动按 `--fees-bps` 计费。
 
 - 基本用法：
 ```
@@ -129,20 +141,42 @@ PYTHONPATH=. python3 scripts/run_minute_backtest.py \
   --start=-14d --symbols ETHUSDT \
   --threshold-grid 30000,50000,80000,100000 \
   --hold-grid 5,10,15,20,25,30,45,60,90,120,180,240 \
-  --metric cum_return --fees-bps 5 --contrarian \
+  --metric sharpe --color-scheme retsharpe \
+  --threshold-sign + \
   --out auto --plot-symbol ETHUSDT
 ```
+> 热图 Y 轴：SELL 侧（`-`）为“正阈值自下而上递增”；BUY 侧（`+`）为“负阈值自上而下递减”。Sharpe>0 渐变（绿→蓝），Sharpe<0 渐变（红→紫）。
 
 - 输出
-  - 单周期：`bt_stats_intraday.json`（累计收益、夏普、回撤、胜率、均盈/均亏）。
-  - 网格：`bt_stats_intraday_grid.(csv|json)`。
-  - 热力图：`heatmap_<metric>.png` 与 `heatmap_<metric>.csv`。
-  - 价格+净流图：`intraday_<symbol>.png`。
+  - 单周期：`bt_stats_intraday_<tag>.json`（累计收益、夏普、回撤、胜率、均盈/均亏）。
+  - 网格：`bt_stats_intraday_grid_<tag>.(csv|json)`；原始/过滤网格 `bt_stats_intraday_heatmap_(raw|filtered)_<tag>.(csv|json)`。
+  - 热力图：`heatmap_<metric>_<tag>.png` 与 `heatmap_<metric>_<tag>.csv`；邻域小图 `heatmap_sharpe_best_{3x3,5x5}_<tag>.{png,csv}`。
+  - 价格+净流图：`intraday_<symbol>_<tag>.png`；交易点位图：`trades_<symbol>_<tag>.png`。
+  - 其中 `<tag>=<coin>_<侧别>_<动作>_<YYYYMMDD_HHMM>`。
+
+### 批量运行（交互）
+```
+python3 scripts/run_minute_backtest_batch.py
+```
+- 当阈值方向选择 both 时，脚本自动生成并依次运行 4 个组合：
+  - 空单爆仓(BUY) 开多 / 空单爆仓(BUY) 开空
+  - 多单爆仓(SELL) 开多 / 多单爆仓(SELL) 开空
+- 输入阈值区间支持百分比步进或固定间隔，内部在“绝对值域”生成后再按方向赋符号；支持“420...” 这类宽松数字输入。
+- 目录与文件命名与单次脚本一致。
+
+### 导出最近 N 分钟净流表
+```
+PYTHONPATH=. python3 -m scripts.export_last15m_flow 60 \
+  --symbols BTCUSDT,ETHUSDT --tz Asia/Shanghai --out auto
+```
+- 输出目录：`output_<coin>_netflow_<YYYYMMDD-HHMM>`；文件 `net_flow_usd.csv`。
+- 列：每币对三列（空单爆仓金额(BUY)、多单爆仓金额(SELL)、净爆仓金额(BUY-SELL)）。
+- 位置参数 `60` 表示最近 60 分钟（默认 60）。
 
 ## 注意事项
 - Influx 表结构：若为“整洁格式”`_field/_value`，代码会自动 pivot 成宽表；可能会看到 `MissingPivotFunction` 警告，不影响结果。
 - 金额推导：优先使用 `usd/quoteQty/notional`；若无则用 `avg_price*quantity`。
-- 时区：默认使用 UTC。
+- 时区：导出脚本默认以 `Asia/Shanghai` 输出；回测图支持 `--tz` 与 `--tz-label`；心跳日志默认每分钟输出一次。
 - 若 Influx 无 K 线，可在 `data/prices/` 放置 `SYMBOL.csv`（列：`date,open,high,low,close,volume`，UTC）。
 
 ## 安全与版本控制
@@ -151,4 +185,3 @@ PYTHONPATH=. python3 scripts/run_minute_backtest.py \
 
 ---
 如需将数据导出为 Qlib 二进制格式并使用 Qlib 投研/回测框架，或需要添加新的分钟级/日内因子、做多币对组合优化、自动参数寻优等，欢迎进一步说明需求，我可以在现有结构上快速扩展。
-

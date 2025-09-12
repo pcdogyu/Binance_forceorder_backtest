@@ -103,6 +103,9 @@ def parse_args():
 
     ap.add_argument("--out", default="auto")
     ap.add_argument("--progress", action="store_true")
+    # debug default ON; allow --no-debug to turn off
+    ap.add_argument("--debug", action="store_true", default=True, help="默认打开调试日志；使用 --no-debug 关闭")
+    ap.add_argument("--no-debug", action="store_false", dest="debug")
     return ap.parse_args()
 
 
@@ -242,6 +245,8 @@ def main():
         "--out", args.out,
         "--plot-symbol", symbols_list[0],
     ]
+    if args.debug:
+        cmd.append("--debug")
     if args.center_zero:
         cmd.append("--center-zero")
     if args.symmetric_zero:

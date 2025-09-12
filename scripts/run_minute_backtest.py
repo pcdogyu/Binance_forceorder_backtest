@@ -55,6 +55,20 @@ def _log(msg: str):
         print(f"[run_minute_backtest] {msg}")
 
 
+_DEBUG = False
+
+
+def _dbg(msg: str):
+    if not _DEBUG:
+        return
+    try:
+        import datetime as _dt
+        ts = _dt.datetime.now().strftime('%H:%M:%S')
+        print(f"[run_minute_backtest {ts} DEBUG] {msg}")
+    except Exception:
+        print(f"[run_minute_backtest DEBUG] {msg}")
+
+
 def parse_args():
     ap = argparse.ArgumentParser(description="Run 1-minute net-orderflow backtest (one-period horizon)")
     ap.add_argument("--start", default="-2d", help="Flux start (e.g., -2d or 2025-01-01)")
@@ -96,12 +110,16 @@ def parse_args():
     ap.add_argument("--use-factor4", action="store_true", help="Enable leader alignment filter (BTC/ETH)")
     ap.add_argument("--only-long", action="store_true", help="Only allow long entries (suppress shorts)")
     ap.add_argument("--only-short", action="store_true", help="Only allow short entries (suppress longs)")
+    ap.add_argument("--debug", action="store_true", help="打印调试日志")
     return ap.parse_args()
 
 
 def main():
     args = parse_args()
+    global _DEBUG
+    _DEBUG = bool(getattr(args, 'debug', False))
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+    _dbg(f"Args parsed. symbols={symbols}, start={args.start}, end={args.end}, measurement={args.measurement}")
     # Auto output directory naming: output_<coinpair>_YYYYMMDD_HHMM
     if args.out.lower() == "auto":
         from datetime import datetime
@@ -114,27 +132,19 @@ def main():
     if df.empty:
         raise SystemExit("No intraday orderflow data in range")
     _log(f"Orderflow rows={len(df)} minutes={df.index.get_level_values('ts').nunique()}")
+    try:
+        syms = df.index.get_level_values('symbol').unique().tolist()
+        ts_vals = df.index.get_level_values('ts')
+        _dbg(f"Data loaded. symbols={len(syms)}, shape={df.shape}, ts_range=[{str(ts_vals.min())}, {str(ts_vals.max())}]")
+    except Exception:
+        pass
 
     os.makedirs(args.out, exist_ok=True)
     if args.hold_grid and args.threshold_grid:
         _log("Detected grid mode (threshold-grid & hold-grid). Preparing heatmap run...")
-        def _parse_list(txt: str, cast):
-            # Accept separators: English/Chinese comma, semicolon, whitespace
-            parts = re.split(r"[\s,;，、]+", txt.strip())
-            out = []
-            for p in parts:
-                if not p:
-                    continue
-                try:
-                    out.append(cast(p))
-                except Exception:
-                    # ignore tokens that cannot be cast
-                    pass
-            # de-duplicate while preserving order
-            return list(dict.fromkeys(out))
-
         holds = _parse_list(args.hold_grid, int)
         thrs = _parse_list(args.threshold_grid, float)
+        _dbg(f"Grid lists parsed. holds={holds}, thrs={thrs}")
         records = []
         total = len(holds) * len(thrs)
         done = 0
@@ -158,6 +168,11 @@ def main():
                     use_factor3=args.use_factor3,
                     mkt_drop_threshold=args.mkt_drop,
                     use_factor4=args.use_factor4,
+                    # Avoid heavy diagnostics in full grid heatmap runs
+                    debug=False,
+                    debug_print=False,
+                    diag_out_dir=None,
+                    diag_symbols=None,
                 )
                 active_minutes = int((weights.abs().sum(axis=1) > 0).sum())
                 rec = {
@@ -203,6 +218,7 @@ def main():
         plot_df.to_csv(os.path.join(args.out, 'bt_stats_intraday_heatmap_filtered.csv'), index=False)
         mat = plot_df.pivot_table(index='thr_disp', columns='hold_min', values=args.metric, aggfunc='mean')
         mat = mat.sort_index().sort_index(axis=1)
+        _dbg(f"Heatmap matrix prepared. shape={mat.shape}, metric={args.metric}")
         import numpy as np
         import matplotlib.pyplot as plt
         from matplotlib.colors import TwoSlopeNorm, Normalize, LinearSegmentedColormap
@@ -396,9 +412,11 @@ def main():
     elif args.hold_grid:
         _log("Detected hold-grid only. Running single-threshold across multiple holds...")
         grid = _parse_list(args.hold_grid, int)
+        _dbg(f"Hold grid parsed: {grid}; threshold={args.threshold}")
         rows = []
         total = len(grid)
         for i, hm in enumerate(grid, 1):
+            _dbg(f"Run backtest: hold_minutes={hm}, threshold={args.threshold}, fees_bps={args.fees_bps}, contrarian={args.contrarian}, thr_sign={args.threshold_sign}")
             port_ret, _ = run_minute_backtest(
                 df,
                 threshold_usd=args.threshold,
@@ -416,7 +434,18 @@ def main():
                 use_factor4=args.use_factor4,
                 only_long=args.only_long,
                 only_short=args.only_short,
+                debug=bool(_DEBUG),
+                debug_print=bool(_DEBUG),
+                diag_out_dir=args.out if _DEBUG else None,
+                diag_symbols=[args.plot_symbol] if _DEBUG and args.plot_symbol else None,
             )
+            if _DEBUG:
+                try:
+                    thr_tag = int(args.threshold) if float(args.threshold).is_integer() else args.threshold
+                    dbg_path = os.path.join(args.out, f"debug_intraday_th{thr_tag}_hm{hm}.csv")
+                    _dbg(f"Diagnostics saved: {dbg_path}")
+                except Exception:
+                    pass
             s = {
                 "hold_min": hm,
                 "cum_return": float((1 + port_ret).prod() - 1),
@@ -440,6 +469,7 @@ def main():
         _log(f"Params: threshold={args.threshold}, hold_min={args.hold_min}, fees_bps={args.fees_bps}, "
              f"on_long_liq={getattr(args,'on_long_liq',None)}, on_short_liq={getattr(args,'on_short_liq',None)}, "
              f"threshold_sign={getattr(args,'threshold_sign','both')}, only_long={args.only_long}, only_short={args.only_short}")
+        _dbg(f"Calling run_minute_backtest with: thr={args.threshold}, hold={args.hold_min}, contrarian={args.contrarian}, factors=[f2={args.use_factor2}, f3={args.use_factor3}, f4={args.use_factor4}], ret_th={args.ret_threshold}, ret_dir={args.ret_direction}")
         port_ret, weights = run_minute_backtest(
             df,
             threshold_usd=args.threshold,
@@ -457,7 +487,18 @@ def main():
             use_factor4=args.use_factor4,
             only_long=args.only_long,
             only_short=args.only_short,
+            debug=bool(_DEBUG),
+            debug_print=bool(_DEBUG),
+            diag_out_dir=args.out if _DEBUG else None,
+            diag_symbols=[args.plot_symbol] if _DEBUG and args.plot_symbol else None,
         )
+        if _DEBUG:
+            try:
+                thr_tag = int(args.threshold) if float(args.threshold).is_integer() else args.threshold
+                dbg_path = os.path.join(args.out, f"debug_intraday_th{thr_tag}_hm{args.hold_min}.csv")
+                _dbg(f"Diagnostics saved: {dbg_path}")
+            except Exception:
+                pass
         weights_var = weights
         stats = {
             "cum_return": float((1 + port_ret).prod() - 1),

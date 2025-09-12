@@ -122,6 +122,11 @@ def run_minute_backtest(
     use_factor4: bool = False,
     only_long: bool = False,
     only_short: bool = False,
+    # Debug options
+    debug: bool = False,
+    debug_print: bool = False,
+    diag_out_dir: Optional[str] = None,
+    diag_symbols: Optional[Iterable[str]] = None,
 ) -> tuple[pd.Series, pd.DataFrame]:
     """
     Simple intraday one-period horizon backtest:
@@ -190,6 +195,9 @@ def run_minute_backtest(
 
     # Optional filters as trade mask
     mask = pd.DataFrame(True, index=idx, columns=cols)
+    f2_mask = pd.DataFrame(True, index=idx, columns=cols)
+    f3_mask = pd.DataFrame(True, index=idx, columns=cols)
+    f4_mask = pd.DataFrame(True, index=idx, columns=cols)
     if use_factor2 and "ret_1m" in df.columns:
         r = df["ret_1m"].unstack("symbol").reindex(index=idx, columns=cols).fillna(0.0)
         if ret_direction == "up":
@@ -198,15 +206,20 @@ def run_minute_backtest(
             cond = r <= -abs(ret_abs_threshold)
         else:  # abs
             cond = r.abs() >= ret_abs_threshold
+        f2_mask = cond
         mask &= cond
     if use_factor3 and "mkt_liq_cnt_chg" in df.columns:
         chg = df["mkt_liq_cnt_chg"].reindex(idx).fillna(0.0)
         sudden = (chg <= -abs(mkt_drop_threshold))
-        mask &= pd.DataFrame({c: sudden.values for c in cols}, index=idx)
+        f3w = pd.DataFrame({c: sudden.values for c in cols}, index=idx)
+        f3_mask = f3w
+        mask &= f3w
     if use_factor4 and "leader_align" in df.columns:
         la = df["leader_align"].unstack("symbol").reindex(index=idx, columns=cols).fillna(False)
+        f4_mask = la
         mask &= la
 
+    pos_before_mask = pos.copy()
     pos = pos.where(mask, 0)
 
     # Equal-weight across active positions per minute
@@ -220,6 +233,86 @@ def run_minute_backtest(
     turnover = w_lag.sub(w_lag.shift(1).fillna(0.0)).abs().sum(axis=1)
     costs = turnover * fees_bps / 1e4
     port_ret_after = port_ret - costs
+    # Build diagnostics if requested
+    if debug:
+        try:
+            # Prepare wide frames used for diagnostics
+            ret_w = df.get("ret_1m")
+            ret_w = ret_w.unstack("symbol").reindex(index=idx, columns=cols).fillna(0.0) if ret_w is not None else pd.DataFrame(0.0, index=idx, columns=cols)
+            mkt_chg = df.get("mkt_liq_cnt_chg")
+            la_w = df.get("leader_align")
+            la_w = la_w.unstack("symbol").reindex(index=idx, columns=cols).fillna(False) if la_w is not None else pd.DataFrame(False, index=idx, columns=cols)
+
+            # Event detection after mask
+            pos_after = np.sign(pos).astype(int)
+            pos_after_prev = pos_after.shift(1).fillna(0).astype(int)
+            changed = pos_after.ne(pos_after_prev)
+
+            # Flatten diagnostics (long format)
+            recs = []
+            for t in idx:
+                for c in cols:
+                    if diag_symbols is not None and c not in diag_symbols:
+                        continue
+                    row = {
+                        'ts': t,
+                        'symbol': c,
+                        'net_flow_usd': float(sig.at[t, c]) if c in sig.columns else 0.0,
+                        'ret_1m': float(ret_w.at[t, c]) if c in ret_w.columns else 0.0,
+                        'cond_pos': int(cond_pos.at[t, c]) if c in cond_pos.columns else 0,
+                        'cond_neg': int(cond_neg.at[t, c]) if c in cond_neg.columns else 0,
+                        'raw_sig': int(raw_sig.at[t, c]) if c in raw_sig.columns else 0,
+                        'pos_before_mask': float(pos_before_mask.at[t, c]) if c in pos_before_mask.columns else 0.0,
+                        'f2_pass': bool(f2_mask.at[t, c]) if c in f2_mask.columns else True,
+                        'f3_pass': bool(f3_mask.at[t, c]) if c in f3_mask.columns else True,
+                        'f4_pass': bool(f4_mask.at[t, c]) if c in f4_mask.columns else True,
+                        'mask_all': bool(mask.at[t, c]) if c in mask.columns else True,
+                        'pos_after_mask': float(pos.at[t, c]) if c in pos.columns else 0.0,
+                        'weight_lag': float(w_lag.at[t, c]) if c in w_lag.columns else 0.0,
+                    }
+                    # Reason when blocked
+                    reasons = []
+                    if not row['mask_all']:
+                        if not row['f2_pass']:
+                            reasons.append('f2_ret')
+                        if not row['f3_pass']:
+                            reasons.append('f3_mkt')
+                        if not row['f4_pass']:
+                            reasons.append('f4_leader')
+                    row['block_reasons'] = ','.join(reasons)
+                    # Event label
+                    ev = None
+                    if changed.at[t, c]:
+                        if pos_after.at[t, c] > 0:
+                            ev = 'entry_long'
+                        elif pos_after.at[t, c] < 0:
+                            ev = 'entry_short'
+                        else:
+                            ev = 'exit_flat'
+                    row['event'] = ev
+                    recs.append(row)
+            diag = pd.DataFrame.from_records(recs)
+
+            # Print concise event-based logs
+            if debug_print:
+                # Only print entries/exits and blocks
+                events = diag.dropna(subset=['event'])
+                for _, r in events.iterrows():
+                    print(f"[intraday debug] {r['ts']} {r['symbol']} {r['event']} raw_sig={r['raw_sig']} pos_before={r['pos_before_mask']} pos_after={r['pos_after_mask']} ret={r['ret_1m']:.4f} flow={r['net_flow_usd']:.0f}")
+                blocks = diag[(diag['pos_before_mask'] != 0) & (~diag['mask_all'])]
+                for _, r in blocks.iterrows():
+                    print(f"[intraday debug] {r['ts']} {r['symbol']} blocked by {r['block_reasons']} raw_sig={r['raw_sig']} ret={r['ret_1m']:.4f} flow={r['net_flow_usd']:.0f}")
+
+            # Save diagnostics CSV
+            if diag_out_dir:
+                os.makedirs(diag_out_dir, exist_ok=True)
+                thr_tag = int(thr) if float(thr).is_integer() else thr
+                out_path = os.path.join(diag_out_dir, f"debug_intraday_th{thr_tag}_hm{hold_minutes}.csv")
+                diag.to_csv(out_path, index=False)
+        except Exception as _e:
+            # Do not fail the backtest if diagnostics fail
+            pass
+
     return port_ret_after, weights
 
 

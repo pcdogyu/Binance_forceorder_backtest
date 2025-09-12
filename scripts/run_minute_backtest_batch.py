@@ -196,15 +196,34 @@ def main():
                 s = input(f"阈值步长(百分比) [默认 {args.thr_step_pct}%]（按等比递增）: ").strip()
                 if s:
                     args.thr_step_pct = float(s)
-                thr_vals = gen_thresholds(args.thr_start, args.thr_end, args.thr_step_pct)
+                # Generate thresholds on absolute magnitudes to avoid negative growth loops,
+                # then apply sign later based on sign_choice
+                start_abs = abs(float(args.thr_start))
+                end_abs = abs(float(args.thr_end))
+                if start_abs > end_abs:
+                    start_abs, end_abs = end_abs, start_abs
+                if args.thr_step_pct is None or args.thr_step_pct <= 0:
+                    args.thr_step_pct = 5.0
+                thr_vals = gen_thresholds(start_abs, end_abs, args.thr_step_pct)
             else:
                 s = input(f"阈值间隔(USD) [默认 {int(args.thr_step_abs)}]（固定间隔，符号可正可负）: ").strip()
                 if s:
                     args.thr_step_abs = float(s)
-                thr_vals = gen_thresholds_abs(args.thr_start, args.thr_end, args.thr_step_abs)
+                # Normalize to absolute domain for generation; sign applied after
+                start_abs = abs(float(args.thr_start))
+                end_abs = abs(float(args.thr_end))
+                if start_abs > end_abs:
+                    start_abs, end_abs = end_abs, start_abs
+                step_abs = abs(float(args.thr_step_abs)) if args.thr_step_abs else 5000.0
+                thr_vals = gen_thresholds_abs(start_abs, end_abs, step_abs)
         except Exception:
             # 回退到百分比方式
-            thr_vals = gen_thresholds(args.thr_start, args.thr_end, args.thr_step_pct)
+            start_abs = abs(float(args.thr_start))
+            end_abs = abs(float(args.thr_end))
+            if start_abs > end_abs:
+                start_abs, end_abs = end_abs, start_abs
+            step_pct = args.thr_step_pct if args.thr_step_pct and args.thr_step_pct > 0 else 5.0
+            thr_vals = gen_thresholds(start_abs, end_abs, step_pct)
     # Normalize threshold list by selected sign for clearer intent
     if sign_choice == '-':
         thr_vals = [-abs(float(x)) for x in thr_vals]

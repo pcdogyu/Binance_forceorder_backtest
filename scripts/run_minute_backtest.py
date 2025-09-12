@@ -142,6 +142,8 @@ def parse_args():
     ap.add_argument("--min-active-minutes", type=int, default=1, help="Filter out combos with less than N active minutes before plotting")
     ap.add_argument("--contrarian", action="store_true", help=">thr short, <-thr long")
     ap.add_argument("--progress", action="store_true", help="Print per-combination progress and save partial results")
+    ap.add_argument("--tz-label", default="UTC+8", help="Timezone label to annotate on plot titles, e.g., UTC+8")
+    ap.add_argument("--tz", default="Asia/Shanghai", help="Timezone for plotting (e.g., Asia/Shanghai for UTC+8)")
     ap.add_argument("--threshold-sign", choices=["+","-","both"], default="both", help="Which side to compare against threshold: '+' => net_flow>=+thr, '-' => net_flow<=-thr, 'both' => both sides")
     # Explicit liquidation-side mapping (overrides --contrarian when set)
     ap.add_argument("--on-long-liq", choices=["long","short","none"], default=None, help="Long liquidation (SELL dominant) -> action")
@@ -165,38 +167,35 @@ def main():
     _DEBUG = bool(getattr(args, 'debug', False))
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
     _dbg(f"Args parsed. symbols={symbols}, start={args.start}, end={args.end}, measurement={args.measurement}")
-    # Auto output directory naming: output_<coinpair>_YYYYMMDD_HHMM
+    # Build name tag: <coinpair>_<多单爆仓|空单爆仓|双侧爆仓>_<long|short|both>_<YYYYMMDD_HHMM>
+    from datetime import datetime
+    ts = datetime.now().strftime('%Y%m%d_%H%M')
+    coin = symbols[0] if symbols else 'multi'
+    sign = getattr(args, 'threshold_sign', 'both')
+    if sign == '-':
+        side_label = '空单爆仓'
+    elif sign == '+':
+        side_label = '多单爆仓'
+    else:
+        side_label = '双侧爆仓'
+    if sign == '-':
+        act = getattr(args, 'on_short_liq', None)
+        if act is None:
+            act = 'long' if getattr(args, 'contrarian', False) else 'short'
+    elif sign == '+':
+        act = getattr(args, 'on_long_liq', None)
+        if act is None:
+            act = 'short' if getattr(args, 'contrarian', False) else 'long'
+    else:
+        a1 = getattr(args, 'on_long_liq', None)
+        a2 = getattr(args, 'on_short_liq', None)
+        if a1 and a2 and a1 == a2:
+            act = a1
+        else:
+            act = 'both'
+    name_tag = f"{coin}_{side_label}_{act}_{ts}"
     if args.out.lower() == "auto":
-        from datetime import datetime
-        ts = datetime.now().strftime('%Y%m%d_%H%M')
-        coin = symbols[0] if symbols else 'multi'
-        # Determine liquidation side label by threshold_sign
-        sign = getattr(args, 'threshold_sign', 'both')
-        if sign == '-':
-            side_label = '空单爆仓'  # short liquidations (BUY dominant)
-        elif sign == '+':
-            side_label = '多单爆仓'  # long liquidations (SELL dominant)
-        else:
-            side_label = '双侧爆仓'
-        # Determine action (long/short) for the active side
-        act = None
-        if sign == '-':
-            act = getattr(args, 'on_short_liq', None)
-            if act is None:
-                act = 'long' if getattr(args, 'contrarian', False) else 'short'
-        elif sign == '+':
-            act = getattr(args, 'on_long_liq', None)
-            if act is None:
-                act = 'short' if getattr(args, 'contrarian', False) else 'long'
-        else:
-            # both sides: if actions match, use it; else mark as mix
-            a1 = getattr(args, 'on_long_liq', None)
-            a2 = getattr(args, 'on_short_liq', None)
-            if a1 and a2 and a1 == a2:
-                act = a1
-            else:
-                act = 'both'
-        args.out = f"output_{coin}_{side_label}_{act}_{ts}"
+        args.out = f"output_{name_tag}"
     # Start a heartbeat that logs at least once per minute
     hb = _Heartbeat()
     hb.start(initial_msg=f"Building 1m orderflow: symbols={symbols}, start={args.start}, end={args.end}, measurement={args.measurement}")
@@ -266,12 +265,12 @@ def main():
                 if args.progress:
                     print(f"[{done}/{total}] thr={thr}, hold_min={hm}, active={active_minutes}, cum_return={rec['cum_return']:.4f}, sharpe={rec['sharpe']:.3f}")
                     # Save partial results to CSV for monitoring
-                    pd.DataFrame(records).to_csv(os.path.join(args.out, 'bt_stats_intraday_heatmap_raw.csv'), index=False)
+                    pd.DataFrame(records).to_csv(os.path.join(args.out, f'bt_stats_intraday_heatmap_raw_{name_tag}.csv'), index=False)
         grid_df = pd.DataFrame(records)
         # Deduplicate any accidental repeated (threshold, hold_min)
         grid_df = grid_df.drop_duplicates(subset=["threshold", "hold_min"], keep="last")
-        grid_df.to_csv(os.path.join(args.out, 'bt_stats_intraday_heatmap_raw.csv'), index=False)
-        grid_df.to_json(os.path.join(args.out, 'bt_stats_intraday_heatmap_raw.json'), orient='records', indent=2)
+        grid_df.to_csv(os.path.join(args.out, f'bt_stats_intraday_heatmap_raw_{name_tag}.csv'), index=False)
+        grid_df.to_json(os.path.join(args.out, f'bt_stats_intraday_heatmap_raw_{name_tag}.json'), orient='records', indent=2)
 
         # Pivot to matrix and plot heatmap with matplotlib
         # Use pivot_table to tolerate accidental duplicates
@@ -293,7 +292,7 @@ def main():
         except Exception:
             plot_df['thr_disp'] = plot_df.get('threshold', 0)
 
-        plot_df.to_csv(os.path.join(args.out, 'bt_stats_intraday_heatmap_filtered.csv'), index=False)
+        plot_df.to_csv(os.path.join(args.out, f'bt_stats_intraday_heatmap_filtered_{name_tag}.csv'), index=False)
         mat = plot_df.pivot_table(index='thr_disp', columns='hold_min', values=args.metric, aggfunc='mean')
         mat = mat.sort_index().sort_index(axis=1)
         _dbg(f"Heatmap matrix prepared. shape={mat.shape}, metric={args.metric}")
@@ -369,14 +368,14 @@ def main():
         ax.set_yticklabels(mat.index)
         ax.set_xlabel('hold_min')
         ax.set_ylabel('threshold_usd')
-        ax.set_title(f'Heatmap: {args.metric}')
+        ax.set_title(f'Heatmap: {args.metric} [{args.tz_label}]')
         cbar = fig.colorbar(im, ax=ax)
         cbar.ax.set_ylabel(args.metric)
         fig.tight_layout()
-        fig.savefig(os.path.join(args.out, f'heatmap_{args.metric}.png'))
+        fig.savefig(os.path.join(args.out, f'heatmap_{args.metric}_{name_tag}.png'))
         plt.close(fig)
         # Also save the pivot matrix
-        mat.to_csv(os.path.join(args.out, f'heatmap_{args.metric}.csv'))
+        mat.to_csv(os.path.join(args.out, f'heatmap_{args.metric}_{name_tag}.csv'))
         _log('Saved heatmap and grid metrics to ' + args.out)
 
         # --- Auto Top-K export ---
@@ -388,13 +387,13 @@ def main():
             if {'sharpe','max_drawdown','win_rate'}.issubset(df_rank.columns):
                 import numpy as _np
                 df_rank['score'] = df_rank['sharpe'] - 0.5*df_rank['max_drawdown'].abs() + 0.2*df_rank['win_rate']
-                df_rank.sort_values('score', ascending=False).head(topk).to_csv(os.path.join(args.out, 'top_by_score.csv'), index=False)
+                df_rank.sort_values('score', ascending=False).head(topk).to_csv(os.path.join(args.out, f'top_by_score_{name_tag}.csv'), index=False)
             def save_top(df_src, col, fname):
                 if col in df_src.columns:
                     df_src.sort_values(col, ascending=False).head(topk).to_csv(os.path.join(args.out, fname), index=False)
-            save_top(df_rank, 'sharpe', 'top_by_sharpe.csv')
-            save_top(df_rank, 'cum_return', 'top_by_cum_return.csv')
-            save_top(df_rank, 'win_rate', 'top_by_win_rate.csv')
+            save_top(df_rank, 'sharpe', f'top_by_sharpe_{name_tag}.csv')
+            save_top(df_rank, 'cum_return', f'top_by_cum_return_{name_tag}.csv')
+            save_top(df_rank, 'win_rate', f'top_by_win_rate_{name_tag}.csv')
         except Exception as e:
             _log(f"Top-K export failed: {e}")
 
@@ -434,11 +433,11 @@ def main():
                     axz.set_yticklabels(matz.index)
                     axz.set_xlabel('hold_min')
                     axz.set_ylabel('threshold_usd')
-                    axz.set_title('Best neighborhood (3x3) by Sharpe')
+                    axz.set_title(f'Best neighborhood (3x3) by Sharpe [{args.tz_label}]')
                     figz.colorbar(imz, ax=axz).ax.set_ylabel('sharpe')
                     figz.tight_layout()
-                    figz.savefig(os.path.join(args.out, 'heatmap_sharpe_best_3x3.png'))
-                    matz.to_csv(os.path.join(args.out, 'heatmap_sharpe_best_3x3.csv'))
+                    figz.savefig(os.path.join(args.out, f'heatmap_sharpe_best_3x3_{name_tag}.png'))
+                    matz.to_csv(os.path.join(args.out, f'heatmap_sharpe_best_3x3_{name_tag}.csv'))
                     _plt.close(figz)
         except Exception as e:
             _log(f"3x3 best-neighborhood plotting failed: {e}")
@@ -479,11 +478,11 @@ def main():
                     ax5.set_yticklabels(mat5.index)
                     ax5.set_xlabel('hold_min')
                     ax5.set_ylabel('threshold_usd')
-                    ax5.set_title('Best neighborhood (5x5) by Score (sharpe - 0.5*|dd| + 0.2*win)')
+                    ax5.set_title(f'Best neighborhood (5x5) by Score (sharpe - 0.5*|dd| + 0.2*win) [{args.tz_label}]')
                     fig5.colorbar(im5, ax=ax5).ax.set_ylabel('sharpe')
                     fig5.tight_layout()
-                    fig5.savefig(os.path.join(args.out, 'heatmap_sharpe_best_5x5.png'))
-                    mat5.to_csv(os.path.join(args.out, 'heatmap_sharpe_best_5x5.csv'))
+                    fig5.savefig(os.path.join(args.out, f'heatmap_sharpe_best_5x5_{name_tag}.png'))
+                    mat5.to_csv(os.path.join(args.out, f'heatmap_sharpe_best_5x5_{name_tag}.csv'))
                     _plt.close(fig5)
         except Exception as e:
             _log(f"5x5 best-neighborhood plotting failed: {e}")
@@ -538,10 +537,10 @@ def main():
             rows.append(s)
             if args.progress:
                 print(f"[{i}/{total}] hold_min={hm}, cum_return={s['cum_return']:.4f}, sharpe={s['sharpe']:.3f}")
-                pd.DataFrame(rows).to_csv(os.path.join(args.out, 'bt_stats_intraday_grid.csv'), index=False)
+                pd.DataFrame(rows).to_csv(os.path.join(args.out, f'bt_stats_intraday_grid_{name_tag}.csv'), index=False)
         df_stats = pd.DataFrame(rows).sort_values('hold_min')
-        df_stats.to_json(os.path.join(args.out, 'bt_stats_intraday_grid.json'), orient='records', indent=2)
-        df_stats.to_csv(os.path.join(args.out, 'bt_stats_intraday_grid.csv'), index=False)
+        df_stats.to_json(os.path.join(args.out, f'bt_stats_intraday_grid_{name_tag}.json'), orient='records', indent=2)
+        df_stats.to_csv(os.path.join(args.out, f'bt_stats_intraday_grid_{name_tag}.csv'), index=False)
         print('Intraday backtest (grid) summary:')
         print(df_stats[['hold_min','cum_return']])
     else:
@@ -589,7 +588,7 @@ def main():
             "avg_win": float(port_ret[port_ret > 0].mean() if (port_ret > 0).any() else 0.0),
             "avg_loss": float(port_ret[port_ret < 0].mean() if (port_ret < 0).any() else 0.0),
         }
-        pd.Series(stats).to_json(os.path.join(args.out, "bt_stats_intraday.json"), indent=2)
+        pd.Series(stats).to_json(os.path.join(args.out, f"bt_stats_intraday_{name_tag}.json"), indent=2)
         _log("Saved stats json")
 
     # Optional plot for a symbol: net flow and close (and trades)
@@ -623,17 +622,17 @@ def main():
             ax1.plot(sub.index, sub["close"], color="b", alpha=max(0.0, min(1.0, args.price_alpha)), label=f"{sym} close")
             ax2 = ax1.twinx()
             ax2.bar(sub.index, sub["net_flow_usd"], color="orange", alpha=0.3, label="net_flow_usd")
-            ax1.set_title(f"{sym} close & net orderflow (1m)")
+            ax1.set_title(f"{sym} close & net orderflow (1m) [{args.tz_label}]")
             ax1.legend(loc="upper left")
             ax2.legend(loc="upper right")
             fig.tight_layout()
-            intraday_path = os.path.join(args.out, f"intraday_{sym}.png")
+            intraday_path = os.path.join(args.out, f"intraday_{sym}_{name_tag}.png")
             fig.savefig(intraday_path)
             plt.close(fig)
 
         if plot_kind in ('both','trades') and 'weights_var' in locals() and weights_var is not None:
-            trades_path = os.path.join(args.out, f"trades_{sym}.png")
-            plot_trades_intraday(df, weights_var, sym, trades_path, price_alpha=max(0.0, min(1.0, args.price_alpha)), marker_size=max(1, args.marker_size))
+            trades_path = os.path.join(args.out, f"trades_{sym}_{name_tag}.png")
+            plot_trades_intraday(df, weights_var, sym, trades_path, price_alpha=max(0.0, min(1.0, args.price_alpha)), marker_size=max(1, args.marker_size), tz_label=args.tz_label)
             plt.close('all')
         # Print the saved paths for visibility
         if intraday_path:

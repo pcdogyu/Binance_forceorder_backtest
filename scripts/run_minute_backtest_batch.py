@@ -145,21 +145,26 @@ def main():
         print("  '-' → 仅使用 net_flow_usd<0 的样本，触发条件：净爆仓幅度 >= |阈值| (多单爆仓/SELL 主导)")
         sign_choice = input("阈值符号选择 [+/-/both，默认 +]（+ 表示多单爆仓，- 表示空单爆仓）: ").strip() or "+"
     sign_choice = sign_choice if sign_choice in ['+','-','both'] else '+'
-    # Step 2: choose actions per included side (unless already provided)
+    # Step 2: choose actions per included side (unless 'both')
     on_long_liq = args.on_long_liq
     on_short_liq = args.on_short_liq
-    # 询问多单爆仓(SELL 主导)时的动作
-    if sign_choice in ['+','both'] and on_long_liq is None:
-        x = input("空单爆仓(BUY主导)触发时动作 [long/short/none，默认 short]（long=开多, short=开空, none=不交易）: ").strip().lower() or 'short'
-        if x not in ['long','short','none']:
-            x = 'short'
-        on_long_liq = x
-    # 询问空单爆仓(BUY 主导)时的动作
-    if sign_choice in ['-','both'] and on_short_liq is None:
-        y = input("多单爆仓(SELL主导)触发时动作 [long/short/none，默认 short]（long=开多, short=开空, none=不交易）: ").strip().lower() or 'short'
-        if y not in ['long','short','none']:
-            y = 'short'
-        on_short_liq = y
+    if sign_choice == 'both':
+        # 不再询问动作；批处理会自动展开四种组合
+        print("已选择 both，将自动生成：空单爆仓开多/开空，多单爆仓开多/开空 四种组合，不再询问动作。")
+        on_long_liq = None
+        on_short_liq = None
+    else:
+        # 询问空/多侧动作
+        if sign_choice == '+' and on_long_liq is None:
+            x = input("空单爆仓(BUY主导)触发时动作 [long/short/none，默认 short]（long=开多, short=开空, none=不交易）: ").strip().lower() or 'short'
+            if x not in ['long','short','none']:
+                x = 'short'
+            on_long_liq = x
+        if sign_choice == '-' and on_short_liq is None:
+            y = input("多单爆仓(SELL主导)触发时动作 [long/short/none，默认 short]（long=开多, short=开空, none=不交易）: ").strip().lower() or 'short'
+            if y not in ['long','short','none']:
+                y = 'short'
+            on_short_liq = y
     # If user chose only one sign, disable the other side
     if sign_choice == '+':
         # 仅多单爆仓侧生效
@@ -270,48 +275,69 @@ def main():
         hold_vals = parse_list(args.hold_grid, int)
     hold_grid_str = ",".join(str(x) for x in hold_vals)
 
-    # assemble command for run_minute_backtest (heatmap run)
-    cmd = [
-        "python3", "-m", "scripts.run_minute_backtest",
-        f"--start=-{int(args.days)}d",
-        "--symbols", ",".join(symbols_list),
-        f"--threshold-grid={thr_grid_str}",
-        f"--hold-grid={hold_grid_str}",
-        "--fees-bps", str(args.fees_bps),
-        "--metric", args.metric,
-        "--color-scheme", args.color_scheme,
-        "--fig-w", str(args.fig_w),
-        "--fig-h", str(args.fig_h),
-        "--xtick-step", str(args.xtick_step),
-        "--min-active-minutes", str(args.min_active_minutes),
-        "--out", args.out,
-        "--plot-symbol", symbols_list[0],
-    ]
-    if args.debug:
-        cmd.append("--debug")
-    if args.center_zero:
-        cmd.append("--center-zero")
-    if args.symmetric_zero:
-        cmd.append("--symmetric-zero")
-    if args.progress:
-        cmd.append("--progress")
-    if only_long:
-        cmd.append("--only-long")
-    if only_short:
-        cmd.append("--only-short")
-    # pass explicit mapping and threshold sign
-    cmd += [f"--threshold-sign={sign_choice}"]
-    if on_long_liq is not None:
-        cmd += ["--on-long-liq", on_long_liq]
-    if on_short_liq is not None:
-        cmd += ["--on-short-liq", on_short_liq]
-
-    # pass plotting prefs for single-run outputs (if later used)
-    cmd += ["--plot-kind", args.plot_kind, "--price-alpha", str(args.price_alpha), "--marker-size", str(args.marker_size)]
+    def build_base_cmd():
+        c = [
+            "python3", "-m", "scripts.run_minute_backtest",
+            f"--start=-{int(args.days)}d",
+            "--symbols", ",".join(symbols_list),
+            f"--threshold-grid={thr_grid_str}",
+            f"--hold-grid={hold_grid_str}",
+            "--fees-bps", str(args.fees_bps),
+            "--metric", args.metric,
+            "--color-scheme", args.color_scheme,
+            "--fig-w", str(args.fig_w),
+            "--fig-h", str(args.fig_h),
+            "--xtick-step", str(args.xtick_step),
+            "--min-active-minutes", str(args.min_active_minutes),
+            "--out", args.out,
+            "--plot-symbol", symbols_list[0],
+        ]
+        if args.debug:
+            c.append("--debug")
+        if args.center_zero:
+            c.append("--center-zero")
+        if args.symmetric_zero:
+            c.append("--symmetric-zero")
+        if args.progress:
+            c.append("--progress")
+        if only_long:
+            c.append("--only-long")
+        if only_short:
+            c.append("--only-short")
+        # plotting prefs for single-run outputs (if later used)
+        c += ["--plot-kind", args.plot_kind, "--price-alpha", str(args.price_alpha), "--marker-size", str(args.marker_size)]
+        return c
 
     env = os.environ.copy(); env['PYTHONPATH'] = os.getcwd()
-    print("Running:", " ".join(cmd))
-    subprocess.run(cmd, check=False, env=env)
+
+    if sign_choice == 'both':
+        # Expand to four runs: 多单爆仓开多/开空，空单爆仓开多/开空
+        combos = [
+            ('+', 'long', None),   # 空单爆仓(BUY) 开多
+            ('+', 'short', None),  # 空单爆仓(BUY) 开空
+            ('-', None, 'long'),   # 多单爆仓(SELL) 开多
+            ('-', None, 'short'),  # 多单爆仓(SELL) 开空
+        ]
+        for sgn, act_plus, act_minus in combos:
+            cmd = build_base_cmd()
+            cmd += [f"--threshold-sign={sgn}"]
+            # Disable the other side explicitly with 'none'
+            if sgn == '+':
+                cmd += ["--on-long-liq", act_plus or 'none', "--on-short-liq", 'none']
+            else:
+                cmd += ["--on-long-liq", 'none', "--on-short-liq", act_minus or 'none']
+            print("Running:", " ".join(cmd))
+            subprocess.run(cmd, check=False, env=env)
+    else:
+        # Single run for selected sign
+        cmd = build_base_cmd()
+        cmd += [f"--threshold-sign={sign_choice}"]
+        if on_long_liq is not None:
+            cmd += ["--on-long-liq", on_long_liq]
+        if on_short_liq is not None:
+            cmd += ["--on-short-liq", on_short_liq]
+        print("Running:", " ".join(cmd))
+        subprocess.run(cmd, check=False, env=env)
 
 
 if __name__ == "__main__":

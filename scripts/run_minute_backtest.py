@@ -145,6 +145,8 @@ def parse_args():
     ap.add_argument("--tz-label", default="UTC+8", help="Timezone label to annotate on plot titles, e.g., UTC+8")
     ap.add_argument("--tz", default="Asia/Shanghai", help="Timezone for plotting (e.g., Asia/Shanghai for UTC+8)")
     ap.add_argument("--threshold-sign", choices=["+","-","both"], default="both", help="Threshold side: '+' => use net_flow_usd>0 (BUY-SELL>0) and compare magnitude >= |thr|; '-' => use net_flow_usd<0 and compare |net_flow| >= |thr|; 'both' => both sides")
+    ap.add_argument("--expand-both-sides", action="store_true", default=True, help="When threshold-sign=both, also run four action combos: (+ long/short) and (- long/short)")
+    ap.add_argument("--no-expand-both-sides", action="store_false", dest="expand_both_sides")
     # Explicit liquidation-side mapping (overrides --contrarian when set)
     ap.add_argument("--on-long-liq", choices=["long","short","none"], default=None, help="Action when '+' side triggers (BUY dominant, 空单爆仓)")
     ap.add_argument("--on-short-liq", choices=["long","short","none"], default=None, help="Action when '-' side triggers (SELL dominant, 多单爆仓)")
@@ -215,6 +217,54 @@ def main():
         pass
 
     os.makedirs(args.out, exist_ok=True)
+    # Expand 'both' into four sub-runs if requested
+    if getattr(args, 'threshold_sign', 'both') == 'both' and getattr(args, 'expand_both_sides', False):
+        import sys, shlex, subprocess
+        base = [sys.executable, "-m", "scripts.run_minute_backtest"]
+        # Preserve common args
+        common = [
+            f"--start={args.start}", f"--end={args.end}", "--symbols", ",".join(symbols),
+        ]
+        if args.threshold_grid:
+            common += [f"--threshold-grid={args.threshold_grid}"]
+        if args.hold_grid:
+            common += [f"--hold-grid={args.hold_grid}"]
+        if not args.threshold_grid and not args.hold_grid:
+            common += ["--threshold", str(args.threshold), "--hold-min", str(args.hold_min)]
+        common += ["--fees-bps", str(args.fees_bps), "--metric", args.metric, "--color-scheme", args.color_scheme,
+                   "--fig-w", str(args.fig_w), "--fig-h", str(args.fig_h), "--xtick-step", str(args.xtick_step),
+                   "--min-active-minutes", str(args.min_active_minutes), "--out", args.out, "--plot-symbol", args.plot_symbol,
+                   "--plot-kind", args.plot_kind, "--price-alpha", str(args.price_alpha), "--marker-size", str(args.marker_size),
+                   "--tz-label", args.tz_label, "--tz", args.tz, "--no-expand-both-sides"]
+        if args.center_zero:
+            common.append("--center-zero")
+        if args.symmetric_zero:
+            common.append("--symmetric-zero")
+        if args.progress:
+            common.append("--progress")
+        if args.only_long:
+            common.append("--only-long")
+        if args.only_short:
+            common.append("--only-short")
+        if _DEBUG:
+            common.append("--debug")
+        combos = [
+            ('+', 'long', None),
+            ('+', 'short', None),
+            ('-', None, 'long'),
+            ('-', None, 'short'),
+        ]
+        env = os.environ.copy(); env['PYTHONPATH'] = os.getcwd()
+        for sgn, act_plus, act_minus in combos:
+            cmd = base + common + [f"--threshold-sign={sgn}"]
+            if sgn == '+':
+                cmd += ["--on-long-liq", act_plus or 'none', "--on-short-liq", 'none']
+            else:
+                cmd += ["--on-long-liq", 'none', "--on-short-liq", act_minus or 'none']
+            print("[run_minute_backtest] Spawning:", " ".join(shlex.quote(x) for x in cmd))
+            subprocess.run(cmd, check=False, env=env)
+        hb.stop()
+        return
     if args.hold_grid and args.threshold_grid:
         _log("Detected grid mode (threshold-grid & hold-grid). Preparing heatmap run...")
         holds = _parse_list(args.hold_grid, int)
@@ -282,19 +332,34 @@ def main():
         # Set display threshold sign per user intent
         try:
             thr_abs = plot_df['threshold'].abs()
-            if getattr(args, 'threshold_sign', 'both') == '-':
-                plot_df['thr_disp'] = -thr_abs
-            elif getattr(args, 'threshold_sign', 'both') == '+':
+            sign_sel = getattr(args, 'threshold_sign', 'both')
+            if sign_sel == '-':
+                # 多单爆仓（SELL 主导）：显示正阈值（最小在最下面）
                 plot_df['thr_disp'] = thr_abs
+            elif sign_sel == '+':
+                # 空单爆仓（BUY 主导）：显示负阈值（-1000 在最上面）
+                plot_df['thr_disp'] = -thr_abs
             else:
-                # both: keep original values
+                # both: 保持原始（若调用端展开为子运行则分别处理）
                 plot_df['thr_disp'] = plot_df['threshold']
         except Exception:
             plot_df['thr_disp'] = plot_df.get('threshold', 0)
 
         plot_df.to_csv(os.path.join(args.out, f'bt_stats_intraday_heatmap_filtered_{name_tag}.csv'), index=False)
         mat = plot_df.pivot_table(index='thr_disp', columns='hold_min', values=args.metric, aggfunc='mean')
-        mat = mat.sort_index().sort_index(axis=1)
+        # Y 轴方向与排序（按你的要求）：
+        #  - 多单爆仓(SELL，'-')：使用正阈值，最小在最下面 → 升序 + origin='lower'
+        #  - 空单爆仓(BUY，'+')：使用负阈值，最大的(接近0)在最上 → 降序 + origin='upper'
+        if getattr(args, 'threshold_sign', 'both') == '-':
+            mat = mat.sort_index(ascending=True)
+            img_origin = 'lower'
+        elif getattr(args, 'threshold_sign', 'both') == '+':
+            mat = mat.sort_index(ascending=False)
+            img_origin = 'upper'
+        else:
+            mat = mat.sort_index(ascending=True)
+            img_origin = 'lower'
+        mat = mat.sort_index(axis=1)
         _dbg(f"Heatmap matrix prepared. shape={mat.shape}, metric={args.metric}")
         import numpy as np
         import matplotlib.pyplot as plt
@@ -302,28 +367,25 @@ def main():
         fig, ax = plt.subplots(figsize=(args.fig_w, args.fig_h))
         data = np.array(mat.values, dtype=float)
         if args.color_scheme == 'retsharpe' and args.metric == 'sharpe':
-            # Build hybrid value in [-1,1] where sign comes from cumulative return and magnitude from Sharpe
-            ret_mat = plot_df.pivot_table(index='threshold', columns='hold_min', values='cum_return', aggfunc='mean')
-            ret_mat = ret_mat.reindex(index=mat.index, columns=mat.columns)
+            # 根据 Sharpe 正负着色：正 → 绿色→蓝色，负 → 红色→紫色
             sharpe = data
-            ret_vals = ret_mat.values.astype(float)
-            pos_mask = np.isfinite(ret_vals) & (ret_vals >= 0)
-            neg_mask = np.isfinite(ret_vals) & (ret_vals < 0)
+            pos_mask = np.isfinite(sharpe) & (sharpe > 0)
+            neg_mask = np.isfinite(sharpe) & (sharpe < 0)
             pos_max = float(np.nanmax(sharpe[pos_mask])) if np.any(pos_mask) else 0.0
-            neg_min = float(np.nanmin(sharpe[neg_mask])) if np.any(neg_mask) else 0.0
+            neg_min = float(np.nanmin(sharpe[neg_mask])) if np.any(neg_mask) else 0.0  # 最小值为负
             score = np.zeros_like(sharpe, dtype=float)
             if pos_max > 0:
                 score[pos_mask] = np.clip(sharpe[pos_mask] / pos_max, 0.0, 1.0)
             if neg_min < 0:
                 score[neg_mask] = -np.clip((-sharpe[neg_mask]) / abs(neg_min), 0.0, 1.0)
 
-            # Construct custom colormap: negative (red→purple), positive (green→blue)
+            # 自定义双端渐变：负 (红→紫)，正 (绿→蓝)
             neg_cmap = LinearSegmentedColormap.from_list('neg', ['#e74c3c', '#6a0dad'])
             pos_cmap = LinearSegmentedColormap.from_list('pos', ['#2ecc71', '#1f77b4'])
             neg_colors = neg_cmap(np.linspace(0, 1, 128))
             pos_colors = pos_cmap(np.linspace(0, 1, 128))
             hybrid = LinearSegmentedColormap.from_list('hybrid', np.vstack([neg_colors, pos_colors]))
-            im = ax.imshow(score, aspect='auto', origin='lower', cmap=hybrid, vmin=-1, vmax=1)
+            im = ax.imshow(score, aspect='auto', origin=img_origin, cmap=hybrid, vmin=-1, vmax=1)
         elif args.center_zero:
             # Robust center-at-zero handling: if data are all >=0 or <=0, anchor the missing side at 0
             vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
@@ -342,10 +404,10 @@ def main():
                 if vmin == vmax:
                     vmin -= 1e-9
                     vmax += 1e-9
-                im = ax.imshow(data, aspect='auto', origin='lower', cmap='RdYlGn', vmin=vmin, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap='RdYlGn', vmin=vmin, vmax=vmax)
             elif vmin < 0.0 < vmax:
                 norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
-                im = ax.imshow(data, aspect='auto', origin='lower', cmap='RdYlGn', norm=norm)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap='RdYlGn', norm=norm)
             else:
                 # All non-negative or all non-positive
                 if vmin >= 0:
@@ -355,9 +417,9 @@ def main():
                 if vmin == vmax:
                     vmin -= 1e-9
                     vmax += 1e-9
-                im = ax.imshow(data, aspect='auto', origin='lower', cmap='RdYlGn', vmin=vmin, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap='RdYlGn', vmin=vmin, vmax=vmax)
         else:
-            im = ax.imshow(data, aspect='auto', origin='lower', cmap='RdYlGn')
+            im = ax.imshow(data, aspect='auto', origin=img_origin, cmap='RdYlGn')
         # X ticks (hold_min) with optional thinning and rotation
         x_all = list(mat.columns)
         step = args.xtick_step if args.xtick_step and args.xtick_step > 0 else max(1, int(len(x_all) / 20))
@@ -418,7 +480,16 @@ def main():
                 hm_neigh = neigh(hms_sorted, b_hm)
                 local = plot_df[plot_df['thr_disp'].isin(thr_neigh) & plot_df['hold_min'].isin(hm_neigh)].copy()
                 if not local.empty:
-                    matz = local.pivot_table(index='thr_disp', columns='hold_min', values='sharpe', aggfunc='mean').sort_index().sort_index(axis=1)
+                    matz = local.pivot_table(index='thr_disp', columns='hold_min', values='sharpe', aggfunc='mean')
+                    if getattr(args, 'threshold_sign', 'both') == '-':
+                        # 多单：正阈值，最小在下
+                        matz = matz.sort_index(ascending=True)
+                    elif getattr(args, 'threshold_sign', 'both') == '+':
+                        # 空单：负阈值，最大的(靠近0)在上
+                        matz = matz.sort_index(ascending=False)
+                    else:
+                        matz = matz.sort_index(ascending=True)
+                    matz = matz.sort_index(axis=1)
                     import numpy as _np
                     import matplotlib.pyplot as _plt
                     from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm
@@ -426,7 +497,7 @@ def main():
                     vmax = float(_np.nanmax(_np.abs(z))) if _np.isfinite(z).any() else 1.0
                     vmin = -vmax
                     figz, axz = _plt.subplots(figsize=(8,6))
-                    imz = axz.imshow(z, aspect='auto', origin='lower', cmap='RdYlGn', norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
+                    imz = axz.imshow(z, aspect='auto', origin=img_origin, cmap='RdYlGn', norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
                     axz.set_xticks(range(len(matz.columns)))
                     axz.set_xticklabels(matz.columns, rotation=45, ha='right')
                     axz.set_yticks(range(len(matz.index)))
@@ -463,7 +534,14 @@ def main():
                 hm_neigh = neigh5(hms_sorted, b_hm)
                 local = plot_df[plot_df['thr_disp'].isin(thr_neigh) & plot_df['hold_min'].isin(hm_neigh)].copy()
                 if not local.empty:
-                    mat5 = local.pivot_table(index='thr_disp', columns='hold_min', values='sharpe', aggfunc='mean').sort_index().sort_index(axis=1)
+                    mat5 = local.pivot_table(index='thr_disp', columns='hold_min', values='sharpe', aggfunc='mean')
+                    if getattr(args, 'threshold_sign', 'both') == '-':
+                        mat5 = mat5.sort_index(ascending=True)
+                    elif getattr(args, 'threshold_sign', 'both') == '+':
+                        mat5 = mat5.sort_index(ascending=False)
+                    else:
+                        mat5 = mat5.sort_index(ascending=True)
+                    mat5 = mat5.sort_index(axis=1)
                     import numpy as _np
                     import matplotlib.pyplot as _plt
                     from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm
@@ -471,7 +549,7 @@ def main():
                     vmax = float(_np.nanmax(_np.abs(z))) if _np.isfinite(z).any() else 1.0
                     vmin = -vmax
                     fig5, ax5 = _plt.subplots(figsize=(9,7))
-                    im5 = ax5.imshow(z, aspect='auto', origin='lower', cmap='RdYlGn', norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
+                    im5 = ax5.imshow(z, aspect='auto', origin=img_origin, cmap='RdYlGn', norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
                     ax5.set_xticks(range(len(mat5.columns)))
                     ax5.set_xticklabels(mat5.columns, rotation=45, ha='right')
                     ax5.set_yticks(range(len(mat5.index)))

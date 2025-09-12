@@ -68,9 +68,9 @@ def parse_args():
     ap.add_argument("--signal-sign", choices=["+","-","both"], default=None,
                     help="Threshold sign semantics: '+'=多单爆仓(SELL 主导, long_liq), '-'=空单爆仓(BUY 主导, short_liq), 'both'=两侧")
     ap.add_argument("--on-long-liq", choices=["long","short","none"], default=None,
-                    help="当多单爆仓(SELL 主导, net_flow<-thr)时的动作；如未提供将交互式询问")
+                    help="当空单爆仓(BUY 主导, 仅使用 net_flow_usd>0 且幅度>=|阈值|)时的动作；如未提供将交互式询问")
     ap.add_argument("--on-short-liq", choices=["long","short","none"], default=None,
-                    help="当空单爆仓(BUY 主导, net_flow>+thr)时的动作；如未提供将交互式询问")
+                    help="当多单爆仓(SELL 主导, 仅使用 net_flow_usd<0 且幅度>=|阈值|)时的动作；如未提供将交互式询问")
 
     # thresholds
     ap.add_argument("--thr-start", type=float, default=5000, help="Threshold start (USD)")
@@ -141,8 +141,8 @@ def main():
     else:
         # 先展示说明，再提示输入
         print("说明: 阈值可以输入正数或负数，程序会按符号自动取正/负并比较：")
-        print("  '+' → 使用 net_flow_usd >= +|阈值|  (空单爆仓/BUY 主导)")
-        print("  '-' → 使用 net_flow_usd <= -|阈值|  (多单爆仓/SELL 主导)")
+        print("  '+' → 仅使用 net_flow_usd>0 的样本，触发条件：净爆仓幅度 >= |阈值| (空单爆仓/BUY 主导)")
+        print("  '-' → 仅使用 net_flow_usd<0 的样本，触发条件：净爆仓幅度 >= |阈值| (多单爆仓/SELL 主导)")
         sign_choice = input("阈值符号选择 [+/-/both，默认 +]（+ 表示多单爆仓，- 表示空单爆仓）: ").strip() or "+"
     sign_choice = sign_choice if sign_choice in ['+','-','both'] else '+'
     # Step 2: choose actions per included side (unless already provided)
@@ -150,13 +150,13 @@ def main():
     on_short_liq = args.on_short_liq
     # 询问多单爆仓(SELL 主导)时的动作
     if sign_choice in ['+','both'] and on_long_liq is None:
-        x = input("多单爆仓(SELL主导)触发时动作 [long/short/none，默认 short]（long=开多, short=开空, none=不交易）: ").strip().lower() or 'short'
+        x = input("空单爆仓(BUY主导)触发时动作 [long/short/none，默认 short]（long=开多, short=开空, none=不交易）: ").strip().lower() or 'short'
         if x not in ['long','short','none']:
             x = 'short'
         on_long_liq = x
     # 询问空单爆仓(BUY 主导)时的动作
     if sign_choice in ['-','both'] and on_short_liq is None:
-        y = input("空单爆仓(BUY主导)触发时动作 [long/short/none，默认 short]（long=开多, short=开空, none=不交易）: ").strip().lower() or 'short'
+        y = input("多单爆仓(SELL主导)触发时动作 [long/short/none，默认 short]（long=开多, short=开空, none=不交易）: ").strip().lower() or 'short'
         if y not in ['long','short','none']:
             y = 'short'
         on_short_liq = y

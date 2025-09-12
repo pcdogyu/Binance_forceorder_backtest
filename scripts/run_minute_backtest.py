@@ -144,10 +144,10 @@ def parse_args():
     ap.add_argument("--progress", action="store_true", help="Print per-combination progress and save partial results")
     ap.add_argument("--tz-label", default="UTC+8", help="Timezone label to annotate on plot titles, e.g., UTC+8")
     ap.add_argument("--tz", default="Asia/Shanghai", help="Timezone for plotting (e.g., Asia/Shanghai for UTC+8)")
-    ap.add_argument("--threshold-sign", choices=["+","-","both"], default="both", help="Which side to compare against threshold: '+' => net_flow>=+thr, '-' => net_flow<=-thr, 'both' => both sides")
+    ap.add_argument("--threshold-sign", choices=["+","-","both"], default="both", help="Threshold side: '+' => use net_flow_usd>0 (BUY-SELL>0) and compare magnitude >= |thr|; '-' => use net_flow_usd<0 and compare |net_flow| >= |thr|; 'both' => both sides")
     # Explicit liquidation-side mapping (overrides --contrarian when set)
-    ap.add_argument("--on-long-liq", choices=["long","short","none"], default=None, help="Long liquidation (SELL dominant) -> action")
-    ap.add_argument("--on-short-liq", choices=["long","short","none"], default=None, help="Short liquidation (BUY dominant) -> action")
+    ap.add_argument("--on-long-liq", choices=["long","short","none"], default=None, help="Action when '+' side triggers (BUY dominant, 空单爆仓)")
+    ap.add_argument("--on-short-liq", choices=["long","short","none"], default=None, help="Action when '-' side triggers (SELL dominant, 多单爆仓)")
     # Filters/factors
     ap.add_argument("--use-factor2", action="store_true", help="Enable 1m return magnitude filter")
     ap.add_argument("--ret-threshold", type=float, default=0.008, help="Abs 1m return threshold (e.g., 0.008 = 0.8%%)")
@@ -172,10 +172,10 @@ def main():
     ts = datetime.now().strftime('%Y%m%d_%H%M')
     coin = symbols[0] if symbols else 'multi'
     sign = getattr(args, 'threshold_sign', 'both')
-    if sign == '-':
-        side_label = '空单爆仓'
-    elif sign == '+':
-        side_label = '多单爆仓'
+    if sign == '+':
+        side_label = '空单爆仓'  # BUY dominant, net_flow_usd>0
+    elif sign == '-':
+        side_label = '多单爆仓'  # SELL dominant, net_flow_usd<0
     else:
         side_label = '双侧爆仓'
     if sign == '-':
@@ -619,6 +619,13 @@ def main():
 
         if plot_kind in ('both','intraday'):
             fig, ax1 = plt.subplots(figsize=(12,5))
+            # Convert time index to desired timezone for plotting
+            try:
+                if getattr(sub.index, 'tz', None) is None:
+                    sub.index = sub.index.tz_localize('UTC')
+                sub.index = sub.index.tz_convert(args.tz)
+            except Exception:
+                pass
             ax1.plot(sub.index, sub["close"], color="b", alpha=max(0.0, min(1.0, args.price_alpha)), label=f"{sym} close")
             ax2 = ax1.twinx()
             ax2.bar(sub.index, sub["net_flow_usd"], color="orange", alpha=0.3, label="net_flow_usd")
@@ -632,7 +639,7 @@ def main():
 
         if plot_kind in ('both','trades') and 'weights_var' in locals() and weights_var is not None:
             trades_path = os.path.join(args.out, f"trades_{sym}_{name_tag}.png")
-            plot_trades_intraday(df, weights_var, sym, trades_path, price_alpha=max(0.0, min(1.0, args.price_alpha)), marker_size=max(1, args.marker_size), tz_label=args.tz_label)
+            plot_trades_intraday(df, weights_var, sym, trades_path, price_alpha=max(0.0, min(1.0, args.price_alpha)), marker_size=max(1, args.marker_size), tz_label=args.tz_label, tz=args.tz)
             plt.close('all')
         # Print the saved paths for visibility
         if intraday_path:

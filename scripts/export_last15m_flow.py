@@ -18,13 +18,13 @@ from src.intraday import build_minute_orderflow
 
 def parse_args():
     ap = argparse.ArgumentParser(description="Export last-N minutes net_flow_usd table from InfluxDB")
-    # Default改为最近1分钟；也支持位置参数 minutes 覆盖
-    ap.add_argument("--start", default="-1m", help="Flux start, e.g. -1m/-30m or 2025-01-01T00:00:00Z")
+    # 默认最近1小时；也支持位置参数 minutes 覆盖
+    ap.add_argument("--start", default="-60m", help="Flux start, e.g. -60m/-30m or 2025-01-01T00:00:00Z")
     ap.add_argument("--end", default="now()", help="Flux stop, e.g. now() or 2025-01-01T00:15:00Z")
     ap.add_argument("--symbols", default="BTCUSDT", help="Comma-separated symbols, e.g. BTCUSDT,ETHUSDT")
     ap.add_argument("--measurement", default="force_orders", help="Influx measurement name")
     ap.add_argument("--out", default="auto", help="Output target: 'auto' uses directory naming output_<coin>_netflow_YYYYMMDD-HHMM; a directory path saves CSV inside; a .csv path saves directly")
-    ap.add_argument("--include-total", action="store_true", help="Append TOTAL column summing across symbols")
+    ap.add_argument("--include-total", action="store_true", help="[Deprecated/ignored] Previously appended TOTAL columns")
     ap.add_argument("--tz", default="Asia/Shanghai", help="Timezone for output index (e.g., Asia/Shanghai for UTC+8)")
     ap.add_argument("minutes", nargs="?", type=int, default=None, help="Optional: fetch last <minutes> instead of --start")
     return ap.parse_args()
@@ -97,10 +97,7 @@ def main():
     table = table.join(_flatten(buy_w, "空单爆仓金额(BUY)"), how="left")
     table = table.join(_flatten(sell_w, "多单爆仓金额(SELL)"), how="left")
     table = table.join(_flatten(net_w, "净爆仓金额(BUY-SELL)"), how="left")
-    if args.include_total:
-        table["TOTAL_空单爆仓金额(BUY)"] = buy_w.sum(axis=1)
-        table["TOTAL_多单爆仓金额(SELL)"] = sell_w.sum(axis=1)
-        table["TOTAL_净爆仓金额(BUY-SELL)"] = net_w.sum(axis=1)
+    # Note: TOTAL 汇总列已按需求移除（即使传入 --include-total 也不会生成）
 
     # Convert index timezone to desired output tz (default Asia/Shanghai, i.e., UTC+8)
     try:

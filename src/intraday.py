@@ -129,20 +129,26 @@ def run_minute_backtest(
     diag_symbols: Optional[Iterable[str]] = None,
 ) -> tuple[pd.Series, pd.DataFrame]:
     """
-    Simple intraday one-period horizon backtest:
-      - Signal: net_flow_usd > thr => +1, < -thr => -1, else 0
+    Simple intraday one-period horizon backtest (updated signal logic):
+      - Use database net flow: net_flow_usd = BUY − SELL
+      - '+' side: use only net_flow_usd > 0 (BUY-dominant, 空单爆仓)，trigger when net_flow_usd >= |thr|
+      - '-' side: use only net_flow_usd < 0 (SELL-dominant, 多单爆仓)，trigger when |net_flow_usd| >= |thr|
       - Position applies next minute (lag 1). Equal-weight across active signals.
     Returns (portfolio_return_series, weights_wide)
     """
     sig = (df["net_flow_usd"].unstack("symbol").fillna(0.0))
     thr = abs(float(threshold_usd))
-    cond_pos = (sig >= thr).astype(int)   # net_flow >= +thr
-    cond_neg = (sig <= -thr).astype(int)  # net_flow <= -thr
-    # Apply threshold_sign filter
+    # Positive side: keep only >0 values (others set to 0), compare magnitude >= thr
+    pos_mag = sig.where(sig > 0.0, 0.0)
+    cond_pos = (pos_mag >= thr).astype(int)
+    # Negative side: keep only <0 values, compare absolute magnitude >= thr
+    neg_mag = (-sig.where(sig < 0.0, 0.0))
+    cond_neg = (neg_mag >= thr).astype(int)
+    # Apply side filter
     if threshold_sign == '+':
-        cond_neg *= 0
+        cond_neg.iloc[:, :] = 0
     elif threshold_sign == '-':
-        cond_pos *= 0
+        cond_pos.iloc[:, :] = 0
 
     # If explicit mapping provided, override legacy contrarian logic
     if (long_liq_action is not None) or (short_liq_action is not None):
@@ -324,6 +330,7 @@ def plot_trades_intraday(
     price_alpha: float = 0.9,
     marker_size: int = 80,
     tz_label: str = "",
+    tz: Optional[str] = None,
 ):
     """
     Plot close price with entry/exit markers based on positions for a single symbol.
@@ -335,6 +342,17 @@ def plot_trades_intraday(
 
     close = df["close"].unstack("symbol")[symbol]
     w = weights[symbol]
+    # Convert indices for plotting if tz provided
+    try:
+        if tz:
+            if getattr(close.index, 'tz', None) is None:
+                close.index = close.index.tz_localize('UTC')
+            close.index = close.index.tz_convert(tz)
+            if getattr(w.index, 'tz', None) is None:
+                w.index = w.index.tz_localize('UTC')
+            w.index = w.index.tz_convert(tz)
+    except Exception:
+        pass
     pos = np.sign(w).fillna(0.0)
     changes = pos.ne(pos.shift(1).fillna(0.0))
     long_in = changes & (pos > 0)

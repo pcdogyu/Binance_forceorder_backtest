@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import threading
+import time
+import datetime as _dt
 import pandas as pd
 import matplotlib.pyplot as plt
 import empyrical as emp
@@ -69,6 +72,48 @@ def _dbg(msg: str):
         print(f"[run_minute_backtest DEBUG] {msg}")
 
 
+class _Heartbeat:
+    """Print a heartbeat log at least once per minute.
+
+    - Call set_msg() to update the message content.
+    - It repeats the last message if nothing changes, satisfying
+      the requirement to reprint when there is no new time.
+    """
+    def __init__(self, prefix: str = "run_minute_backtest", interval_sec: int = 60):
+        self._prefix = prefix
+        self._interval = max(1, int(interval_sec))
+        self._msg = ""
+        self._stop = threading.Event()
+        self._th = None
+
+    def set_msg(self, msg: str):
+        self._msg = str(msg or "")
+
+    def _loop(self):
+        last_print = 0.0
+        while not self._stop.is_set():
+            now = time.time()
+            if now - last_print >= self._interval:
+                ts = _dt.datetime.now().strftime('%H:%M:%S')
+                print(f"[run_minute_backtest {ts}] {self._msg}")
+                last_print = now
+            # Check stop flag frequently
+            self._stop.wait(1.0)
+
+    def start(self, initial_msg: str = ""):
+        self.set_msg(initial_msg)
+        self._th = threading.Thread(target=self._loop, name="run_minute_backtest-heartbeat", daemon=True)
+        self._th.start()
+
+    def stop(self):
+        try:
+            self._stop.set()
+            if self._th is not None:
+                self._th.join(timeout=2.0)
+        except Exception:
+            pass
+
+
 def parse_args():
     ap = argparse.ArgumentParser(description="Run 1-minute net-orderflow backtest (one-period horizon)")
     ap.add_argument("--start", default="-2d", help="Flux start (e.g., -2d or 2025-01-01)")
@@ -103,7 +148,7 @@ def parse_args():
     ap.add_argument("--on-short-liq", choices=["long","short","none"], default=None, help="Short liquidation (BUY dominant) -> action")
     # Filters/factors
     ap.add_argument("--use-factor2", action="store_true", help="Enable 1m return magnitude filter")
-    ap.add_argument("--ret-threshold", type=float, default=0.008, help="Abs 1m return threshold (e.g., 0.008 = 0.8%)")
+    ap.add_argument("--ret-threshold", type=float, default=0.008, help="Abs 1m return threshold (e.g., 0.008 = 0.8%%)")
     ap.add_argument("--ret-direction", choices=["abs","up","down"], default="abs", help="Direction for 1m return filter: abs/up/down")
     ap.add_argument("--use-factor3", action="store_true", help="Enable market-wide liq count sudden drop filter")
     ap.add_argument("--mkt-drop", type=float, default=0.3, help="Market liq count drop threshold (fraction)")
@@ -125,17 +170,48 @@ def main():
         from datetime import datetime
         ts = datetime.now().strftime('%Y%m%d_%H%M')
         coin = symbols[0] if symbols else 'multi'
-        args.out = f"output_{coin}_{ts}"
+        # Determine liquidation side label by threshold_sign
+        sign = getattr(args, 'threshold_sign', 'both')
+        if sign == '-':
+            side_label = '空单爆仓'  # short liquidations (BUY dominant)
+        elif sign == '+':
+            side_label = '多单爆仓'  # long liquidations (SELL dominant)
+        else:
+            side_label = '双侧爆仓'
+        # Determine action (long/short) for the active side
+        act = None
+        if sign == '-':
+            act = getattr(args, 'on_short_liq', None)
+            if act is None:
+                act = 'long' if getattr(args, 'contrarian', False) else 'short'
+        elif sign == '+':
+            act = getattr(args, 'on_long_liq', None)
+            if act is None:
+                act = 'short' if getattr(args, 'contrarian', False) else 'long'
+        else:
+            # both sides: if actions match, use it; else mark as mix
+            a1 = getattr(args, 'on_long_liq', None)
+            a2 = getattr(args, 'on_short_liq', None)
+            if a1 and a2 and a1 == a2:
+                act = a1
+            else:
+                act = 'both'
+        args.out = f"output_{coin}_{side_label}_{act}_{ts}"
+    # Start a heartbeat that logs at least once per minute
+    hb = _Heartbeat()
+    hb.start(initial_msg=f"Building 1m orderflow: symbols={symbols}, start={args.start}, end={args.end}, measurement={args.measurement}")
     ic = InfluxConnector(InfluxConfig())
     _log(f"Building 1m orderflow: symbols={symbols}, start={args.start}, end={args.end}, measurement={args.measurement}")
     df = build_minute_orderflow(ic, start=args.start, stop=args.end, symbols=symbols, measurement=args.measurement)
     if df.empty:
+        hb.stop()
         raise SystemExit("No intraday orderflow data in range")
     _log(f"Orderflow rows={len(df)} minutes={df.index.get_level_values('ts').nunique()}")
     try:
         syms = df.index.get_level_values('symbol').unique().tolist()
         ts_vals = df.index.get_level_values('ts')
         _dbg(f"Data loaded. symbols={len(syms)}, shape={df.shape}, ts_range=[{str(ts_vals.min())}, {str(ts_vals.max())}]")
+        hb.set_msg(f"Orderflow ready. minutes={ts_vals.nunique()} ts=[{str(ts_vals.min())} → {str(ts_vals.max())}] symbols={len(syms)}")
     except Exception:
         pass
 
@@ -153,6 +229,7 @@ def main():
             for hm in holds:
                 if done == 0:
                     _log("Starting grid backtest iterations...")
+                hb.set_msg(f"Grid running [{done+1}/{total}] thr={thr} hold_min={hm}")
                 port_ret, weights = run_minute_backtest(
                     df,
                     threshold_usd=thr,
@@ -201,6 +278,7 @@ def main():
         plot_df = grid_df[grid_df.get('active_minutes', 0) >= args.min_active_minutes].copy()
         if plot_df.empty:
             print('No combinations with sufficient active minutes to plot. Raw grid saved to', args.out)
+            hb.stop()
             return
         # Set display threshold sign per user intent
         try:
@@ -411,11 +489,13 @@ def main():
             _log(f"5x5 best-neighborhood plotting failed: {e}")
     elif args.hold_grid:
         _log("Detected hold-grid only. Running single-threshold across multiple holds...")
+        hb.set_msg(f"Hold-grid only: threshold={args.threshold} running {len(_parse_list(args.hold_grid, int))} holds")
         grid = _parse_list(args.hold_grid, int)
         _dbg(f"Hold grid parsed: {grid}; threshold={args.threshold}")
         rows = []
         total = len(grid)
         for i, hm in enumerate(grid, 1):
+            hb.set_msg(f"Hold-grid [{i}/{total}] threshold={args.threshold} hold_min={hm}")
             _dbg(f"Run backtest: hold_minutes={hm}, threshold={args.threshold}, fees_bps={args.fees_bps}, contrarian={args.contrarian}, thr_sign={args.threshold_sign}")
             port_ret, _ = run_minute_backtest(
                 df,
@@ -466,6 +546,7 @@ def main():
         print(df_stats[['hold_min','cum_return']])
     else:
         _log("Detected single-run mode. Running one (threshold, hold_min) backtest...")
+        hb.set_msg(f"Single-run thr={args.threshold} hold_min={args.hold_min}")
         _log(f"Params: threshold={args.threshold}, hold_min={args.hold_min}, fees_bps={args.fees_bps}, "
              f"on_long_liq={getattr(args,'on_long_liq',None)}, on_short_liq={getattr(args,'on_short_liq',None)}, "
              f"threshold_sign={getattr(args,'threshold_sign','both')}, only_long={args.only_long}, only_short={args.only_short}")
@@ -565,6 +646,8 @@ def main():
     if not args.hold_grid:
         _log("Intraday backtest stats:")
         print(pd.Series(stats))
+    # Stop heartbeat once all outputs are saved/logged
+    hb.stop()
     _log(f"Saved outputs to {args.out}")
 
 

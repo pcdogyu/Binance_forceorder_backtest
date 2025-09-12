@@ -213,17 +213,40 @@ def main():
     thr_grid_str = ",".join(str(int(float(x))) for x in thr_vals)
 
     if args.hold_grid is None:
-        # 交互式询问持仓分钟最小/最大/间隔
+        # 交互式询问持仓分钟最小/最大/间隔（宽松解析，容忍如“420...”输入）
+        def _parse_int_loose(s: str, default: int) -> int:
+            s = (s or "").strip()
+            if not s:
+                return default
+            try:
+                return int(s)
+            except Exception:
+                m = re.search(r"-?\d+", s)
+                return int(m.group(0)) if m else default
+
         try:
             smin = input("持仓最小分钟 [默认 1]: ").strip()
-            hmin = int(smin) if smin else 1
-            smax = input("持仓最大分钟 [默认 240]: ").strip()
-            hmax = int(smax) if smax else 240
+            hmin = _parse_int_loose(smin, 1)
+            smax = input("持仓最大分钟 [默认 480]: ").strip()
+            hmax = _parse_int_loose(smax, 480)
             sstep = input("持仓间隔分钟 [默认 5]: ").strip()
-            hstep = int(sstep) if sstep else 5
+            hstep = _parse_int_loose(sstep, 5)
+
+            # 基本校验与修正
+            if hmin < 1:
+                hmin = 1
+            if hstep <= 0:
+                hstep = 5
+            if hmax < hmin:
+                hmax = hmin
+
             hold_vals = list(range(hmin, hmax + 1, hstep))
+            if not hold_vals:
+                # 兜底：生成一个单点网格
+                hold_vals = [hmin]
         except Exception:
-            hold_vals = [1,2,3,4,5,10,15,20,25,30,45,60,90,120,180,240]
+            # 回退默认网格（扩展至 480 分钟）
+            hold_vals = [1,2,3,4,5,10,15,20,25,30,45,60,90,120,180,240,300,360,420,480]
     else:
         hold_vals = parse_list(args.hold_grid, int)
     hold_grid_str = ",".join(str(x) for x in hold_vals)

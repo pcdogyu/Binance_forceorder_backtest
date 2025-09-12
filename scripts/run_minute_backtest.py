@@ -24,6 +24,37 @@ from src.influx_client import InfluxConnector
 from src.intraday import build_minute_orderflow, run_minute_backtest, plot_trades_intraday
 
 
+def _parse_list(txt: str, cast):
+    """Parse a delimited string into a list of casted values.
+
+    Accepts English/Chinese commas, semicolons, or whitespace as separators.
+    Silently skips tokens that fail casting and preserves order while de-duplicating.
+    """
+    if txt is None:
+        return []
+    parts = re.split(r"[\s,;，、]+", str(txt).strip())
+    out = []
+    for p in parts:
+        if not p:
+            continue
+        try:
+            out.append(cast(p))
+        except Exception:
+            # ignore tokens that cannot be cast
+            pass
+    # de-duplicate while preserving order
+    return list(dict.fromkeys(out))
+
+
+def _log(msg: str):
+    try:
+        import datetime as _dt
+        ts = _dt.datetime.now().strftime('%H:%M:%S')
+        print(f"[run_minute_backtest {ts}] {msg}")
+    except Exception:
+        print(f"[run_minute_backtest] {msg}")
+
+
 def parse_args():
     ap = argparse.ArgumentParser(description="Run 1-minute net-orderflow backtest (one-period horizon)")
     ap.add_argument("--start", default="-2d", help="Flux start (e.g., -2d or 2025-01-01)")
@@ -78,13 +109,15 @@ def main():
         coin = symbols[0] if symbols else 'multi'
         args.out = f"output_{coin}_{ts}"
     ic = InfluxConnector(InfluxConfig())
-
+    _log(f"Building 1m orderflow: symbols={symbols}, start={args.start}, end={args.end}, measurement={args.measurement}")
     df = build_minute_orderflow(ic, start=args.start, stop=args.end, symbols=symbols, measurement=args.measurement)
     if df.empty:
         raise SystemExit("No intraday orderflow data in range")
+    _log(f"Orderflow rows={len(df)} minutes={df.index.get_level_values('ts').nunique()}")
 
     os.makedirs(args.out, exist_ok=True)
     if args.hold_grid and args.threshold_grid:
+        _log("Detected grid mode (threshold-grid & hold-grid). Preparing heatmap run...")
         def _parse_list(txt: str, cast):
             # Accept separators: English/Chinese comma, semicolon, whitespace
             parts = re.split(r"[\s,;，、]+", txt.strip())
@@ -105,8 +138,11 @@ def main():
         records = []
         total = len(holds) * len(thrs)
         done = 0
+        _log(f"Grid sizes: thresholds={len(thrs)}, holds={len(holds)}, total={len(thrs)*len(holds)}")
         for thr in thrs:
             for hm in holds:
+                if done == 0:
+                    _log("Starting grid backtest iterations...")
                 port_ret, weights = run_minute_backtest(
                     df,
                     threshold_usd=thr,
@@ -247,7 +283,7 @@ def main():
         plt.close(fig)
         # Also save the pivot matrix
         mat.to_csv(os.path.join(args.out, f'heatmap_{args.metric}.csv'))
-        print('Saved heatmap and grid metrics to', args.out)
+        _log('Saved heatmap and grid metrics to ' + args.out)
 
         # --- Auto Top-K export ---
         try:
@@ -266,7 +302,7 @@ def main():
             save_top(df_rank, 'cum_return', 'top_by_cum_return.csv')
             save_top(df_rank, 'win_rate', 'top_by_win_rate.csv')
         except Exception as e:
-            print(f"Top-K export failed: {e}")
+            _log(f"Top-K export failed: {e}")
 
         # --- 3x3 best-neighborhood plot (by sharpe) ---
         try:
@@ -311,7 +347,7 @@ def main():
                     matz.to_csv(os.path.join(args.out, 'heatmap_sharpe_best_3x3.csv'))
                     _plt.close(figz)
         except Exception as e:
-            print(f"3x3 best-neighborhood plotting failed: {e}")
+            _log(f"3x3 best-neighborhood plotting failed: {e}")
 
         # --- 5x5 best-neighborhood plot using composite score ---
         try:
@@ -356,8 +392,9 @@ def main():
                     mat5.to_csv(os.path.join(args.out, 'heatmap_sharpe_best_5x5.csv'))
                     _plt.close(fig5)
         except Exception as e:
-            print(f"5x5 best-neighborhood plotting failed: {e}")
+            _log(f"5x5 best-neighborhood plotting failed: {e}")
     elif args.hold_grid:
+        _log("Detected hold-grid only. Running single-threshold across multiple holds...")
         grid = _parse_list(args.hold_grid, int)
         rows = []
         total = len(grid)
@@ -399,6 +436,10 @@ def main():
         print('Intraday backtest (grid) summary:')
         print(df_stats[['hold_min','cum_return']])
     else:
+        _log("Detected single-run mode. Running one (threshold, hold_min) backtest...")
+        _log(f"Params: threshold={args.threshold}, hold_min={args.hold_min}, fees_bps={args.fees_bps}, "
+             f"on_long_liq={getattr(args,'on_long_liq',None)}, on_short_liq={getattr(args,'on_short_liq',None)}, "
+             f"threshold_sign={getattr(args,'threshold_sign','both')}, only_long={args.only_long}, only_short={args.only_short}")
         port_ret, weights = run_minute_backtest(
             df,
             threshold_usd=args.threshold,
@@ -427,6 +468,7 @@ def main():
             "avg_loss": float(port_ret[port_ret < 0].mean() if (port_ret < 0).any() else 0.0),
         }
         pd.Series(stats).to_json(os.path.join(args.out, "bt_stats_intraday.json"), indent=2)
+        _log("Saved stats json")
 
     # Optional plot for a symbol: net flow and close (and trades)
     try:
@@ -473,16 +515,16 @@ def main():
             plt.close('all')
         # Print the saved paths for visibility
         if intraday_path:
-            print(f"Saved intraday plot: {intraday_path}")
+            _log(f"Saved intraday plot: {intraday_path}")
         if trades_path:
-            print(f"Saved trades plot: {trades_path}")
+            _log(f"Saved trades plot: {trades_path}")
     except Exception as e:
-        print(f"Plotting failed: {e}")
+        _log(f"Plotting failed: {e}")
 
     if not args.hold_grid:
-        print("Intraday backtest stats:")
+        _log("Intraday backtest stats:")
         print(pd.Series(stats))
-    print(f"Saved outputs to {args.out}")
+    _log(f"Saved outputs to {args.out}")
 
 
 if __name__ == "__main__":

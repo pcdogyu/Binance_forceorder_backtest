@@ -366,6 +366,14 @@ def main():
         from matplotlib.colors import TwoSlopeNorm, Normalize, LinearSegmentedColormap
         fig, ax = plt.subplots(figsize=(args.fig_w, args.fig_h))
         data = np.array(mat.values, dtype=float)
+        # Build a custom diverging colormap for returns:
+        # negatives: red→purple, positives: green→blue
+        import numpy as _np
+        _neg_map = LinearSegmentedColormap.from_list('neg_ret', ['#e74c3c', '#6a0dad'])
+        _pos_map = LinearSegmentedColormap.from_list('pos_ret', ['#2ecc71', '#1f77b4'])
+        _neg_colors = _neg_map(_np.linspace(0, 1, 128))
+        _pos_colors = _pos_map(_np.linspace(0, 1, 128))
+        _ret_cmap = LinearSegmentedColormap.from_list('ret_posneg', _np.vstack([_neg_colors, _pos_colors]))
         if args.color_scheme == 'retsharpe' and args.metric == 'sharpe':
             # 根据 Sharpe 正负着色：正 → 绿色→蓝色，负 → 红色→紫色
             sharpe = data
@@ -379,13 +387,26 @@ def main():
             if neg_min < 0:
                 score[neg_mask] = -np.clip((-sharpe[neg_mask]) / abs(neg_min), 0.0, 1.0)
 
-            # 自定义双端渐变：负 (红→紫)，正 (绿→蓝)
-            neg_cmap = LinearSegmentedColormap.from_list('neg', ['#e74c3c', '#6a0dad'])
-            pos_cmap = LinearSegmentedColormap.from_list('pos', ['#2ecc71', '#1f77b4'])
-            neg_colors = neg_cmap(np.linspace(0, 1, 128))
-            pos_colors = pos_cmap(np.linspace(0, 1, 128))
-            hybrid = LinearSegmentedColormap.from_list('hybrid', np.vstack([neg_colors, pos_colors]))
-            im = ax.imshow(score, aspect='auto', origin=img_origin, cmap=hybrid, vmin=-1, vmax=1)
+            im = ax.imshow(score, aspect='auto', origin=img_origin, cmap=_ret_cmap, vmin=-1, vmax=1)
+        elif args.metric == 'cum_return':
+            # Use requested color scheme for cumulative returns.
+            vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
+            vmax = float(np.nanmax(data)) if np.isfinite(data).any() else 1.0
+            if not np.isfinite(vmin):
+                vmin = -1.0
+            if not np.isfinite(vmax):
+                vmax = 1.0
+            if args.center_zero:
+                if args.symmetric_zero:
+                    bound = max(abs(vmin), abs(vmax))
+                    vmin, vmax = -bound, bound
+                if vmin == vmax:
+                    vmin = min(vmin, 0.0) - 1e-9
+                    vmax = max(vmax, 0.0) + 1e-9
+                norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, norm=norm)
+            else:
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap)
         elif args.center_zero:
             # Robust center-at-zero handling: if data are all >=0 or <=0, anchor the missing side at 0
             vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
@@ -404,10 +425,10 @@ def main():
                 if vmin == vmax:
                     vmin -= 1e-9
                     vmax += 1e-9
-                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap='RdYlGn', vmin=vmin, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=('RdYlGn' if args.metric != 'cum_return' else _ret_cmap), vmin=vmin, vmax=vmax)
             elif vmin < 0.0 < vmax:
                 norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
-                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap='RdYlGn', norm=norm)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=('RdYlGn' if args.metric != 'cum_return' else _ret_cmap), norm=norm)
             else:
                 # All non-negative or all non-positive
                 if vmin >= 0:
@@ -417,9 +438,9 @@ def main():
                 if vmin == vmax:
                     vmin -= 1e-9
                     vmax += 1e-9
-                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap='RdYlGn', vmin=vmin, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=('RdYlGn' if args.metric != 'cum_return' else _ret_cmap), vmin=vmin, vmax=vmax)
         else:
-            im = ax.imshow(data, aspect='auto', origin=img_origin, cmap='RdYlGn')
+            im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=('RdYlGn' if args.metric != 'cum_return' else _ret_cmap))
         # X ticks (hold_min) with optional thinning and rotation
         x_all = list(mat.columns)
         step = args.xtick_step if args.xtick_step and args.xtick_step > 0 else max(1, int(len(x_all) / 20))

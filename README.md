@@ -8,7 +8,7 @@
   - 因子3：全市场爆仓数量变化（zscore）。
   - 因子4：BTC/ETH 方向对小币种的引导。
 - 支持 Alphalens（因子分层分析）与 PyFolio/empyrical（绩效指标）。
-- 提供：日频简易回测、分钟级订单流回测（净流阈值触发）、交易点位图、二维参数热力图。
+- 提供：日频简易回测、分钟级订单流回测（净流阈值触发，默认逆势映射）、交易点位图、二维参数热力图。
 - 关键口径（分钟频）：
   - 净爆仓（净流）定义：`net_flow_usd = BUY − SELL`（BUY=空单爆仓为正，SELL=多单爆仓为负）。
   - 阈值方向：
@@ -19,6 +19,7 @@
     - SELL 侧（`-`）：Y 轴显示“正阈值”，自下而上递增（1000, 2000, …）。
     - BUY 侧（`+`）：Y 轴显示“负阈值”，自上而下递减（-1000, -2000, …）。
   - 热图（Sharpe 配色）：Sharpe>0 用绿→蓝渐变，Sharpe<0 用红→紫渐变。
+  - 方向映射（分钟频默认）：空单爆仓(+)→开空，多单爆仓(-)→开多；可用 `--no-contrarian` 切换为顺势。
   - 输出命名：目录 `output_<coin>_<侧别>_<动作>_<YYYYMMDD_HHMM>`；所有 CSV/PNG 文件名均带同样的 tag，易于对照。
   - 运行心跳：长任务期间每分钟打印一次进度心跳（可重复上一条），避免“卡住”错觉。
 
@@ -103,9 +104,9 @@ python scripts/run_backtest.py \
 ```
 > `--out auto` 将自动生成 `output_<coinpair>_YYYYMMDD_HHMM` 目录。
 
-- 因子1 顺/逆势与不对称阈值：
-  - 顺势（默认）：看到多单爆仓大开多、空单爆仓大开空（阈值正数）。
-  - 逆势：增加 `--liq-contrarian`。
+- 因子1 顺/逆势与不对称阈值（说明针对日频因子脚本；分钟频见下文）：
+  - 顺势（默认，日频脚本）：看到多单爆仓大开多、空单爆仓大开空（阈值正数）。
+  - 逆势（日频脚本）：增加 `--liq-contrarian`。
   - 不对称阈值：`--long-liq-threshold 50000 --short-liq-threshold -5000`（空侧阈值为负可触发 `< -5000` 规则）。
 
 ## 分钟级订单流回测
@@ -115,6 +116,7 @@ python scripts/run_backtest.py \
   - `--threshold-sign +`（空单爆仓/BUY 主导）：仅用 `net_flow_usd>0`，触发 `net_flow_usd ≥ |thr|`。
   - `--threshold-sign -`（多单爆仓/SELL 主导）：仅用 `net_flow_usd<0`，触发 `|net_flow_usd| ≥ |thr|`。
   - `both`：默认展开为 4 组动作（BUY 开多/开空、SELL 开多/开空）分别回测。
+  - 映射默认值（分钟频脚本）：默认采用“逆势”映射（空单爆仓→开空，多单爆仓→开多）。如需顺势，请添加 `--no-contrarian`。
 - 执行与成本：信号滞后 1 分钟生效，持有 `hold_minutes` 分钟；权重变动按 `--fees-bps` 计费。
 
 - 基本用法：
@@ -122,7 +124,7 @@ python scripts/run_backtest.py \
 PYTHONPATH=. python3 scripts/run_minute_backtest.py \
   --start=-14d --symbols ETHUSDT \
   --threshold 50000 --fees-bps 5 \
-  --hold-min 60 --contrarian \
+  --hold-min 60 \
   --out auto --plot-symbol ETHUSDT
 ```
 
@@ -132,7 +134,7 @@ PYTHONPATH=. python3 scripts/run_minute_backtest.py \
   --start=-14d --symbols ETHUSDT \
   --threshold 50000 --fees-bps 5 \
   --hold-grid 5,10,15,20,25,30,45,60,90,120,180,240 \
-  --contrarian --out auto
+  --out auto
 ```
 
 - 二维参数热力图（阈值 × 持仓，指标可选 `cum_return/sharpe/max_drawdown/win_rate`）：
@@ -146,6 +148,8 @@ PYTHONPATH=. python3 scripts/run_minute_backtest.py \
   --out auto --plot-symbol ETHUSDT
 ```
 > 热图 Y 轴：SELL 侧（`-`）为“正阈值自下而上递增”；BUY 侧（`+`）为“负阈值自上而下递减”。Sharpe>0 渐变（绿→蓝），Sharpe<0 渐变（红→紫）。
+
+小贴士：若需改为“顺势”交易（空单爆仓→开多，多单爆仓→开空），在任意分钟脚本命令中追加 `--no-contrarian` 即可。
 
 - 输出
   - 单周期：`bt_stats_intraday_<tag>.json`（累计收益、夏普、回撤、胜率、均盈/均亏）。
@@ -162,7 +166,30 @@ python3 scripts/run_minute_backtest_batch.py
   - 空单爆仓(BUY) 开多 / 空单爆仓(BUY) 开空
   - 多单爆仓(SELL) 开多 / 多单爆仓(SELL) 开空
 - 输入阈值区间支持百分比步进或固定间隔，内部在“绝对值域”生成后再按方向赋符号；支持“420...” 这类宽松数字输入。
-- 目录与文件命名与单次脚本一致。
+ - 目录与文件命名与单次脚本一致。
+
+### 批量运行（非交互）
+- 最近 6 小时，双侧展开（四组合），默认逆势映射；不指定指标时自动输出“累计回报 + Sharpe”两张热力图：
+```
+python3 -m scripts.run_minute_backtest_batch \
+  --symbols DOGEUSDT \
+  --lookback=-6h \
+  --signal-sign both --position both \
+  --threshold-grid 5000,7000,9000 \
+  --hold-grid 1,5,10,15,30,60 \
+  --out output_DOGEUSDT
+```
+- 指定多指标（例如再加胜率）：
+```
+python3 -m scripts.run_minute_backtest_batch \
+  --symbols DOGEUSDT --lookback=-6h \
+  --signal-sign both --position both \
+  --threshold-grid 5000,7000,9000 \
+  --hold-grid 1,5,10,15,30,60 \
+  --metrics cum_return,sharpe,win_rate \
+  --out output_DOGEUSDT
+```
+> 若需顺势映射，请在命令后追加 `--no-contrarian`。
 
 ### 导出最近 N 分钟净流表
 ```

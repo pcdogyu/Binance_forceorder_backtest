@@ -59,7 +59,8 @@ def gen_thresholds_abs(start: float, end: float, step_abs: float) -> List[int]:
 def parse_args():
     ap = argparse.ArgumentParser(description="Batch wrapper for run_minute_backtest.py")
     ap.add_argument("--symbols", help="Comma-separated symbols, e.g., BTCUSDT,ETHUSDT")
-    ap.add_argument("--days", type=int, default=30, help="Backtest lookback days, e.g., 30")
+    ap.add_argument("--days", type=int, default=30, help="Backtest lookback days (integer). Ignored when --lookback is provided.")
+    ap.add_argument("--lookback", default=None, help="Flux lookback for start, e.g., -6h, -2d, 2025-01-01. Overrides --days.")
     # liquidation side mapping: long_liq(SELL dominant)->prefer short; short_liq(BUY dominant)->prefer long
     ap.add_argument("--side", choices=["long_liq", "short_liq", "both"], default="both",
                     help="Which liquidation side you focus on: long_liq(SELL), short_liq(BUY), or both")
@@ -87,7 +88,10 @@ def parse_args():
     ap.add_argument("--fees-bps", type=float, default=5.0)
 
     # plotting defaults (heatmap run)
-    ap.add_argument("--metric", default="sharpe")
+    # If neither --metric nor --metrics is provided, the inner runner
+    # will default to generating both cum_return and sharpe heatmaps.
+    ap.add_argument("--metric", default=None, help="Single metric to plot (overridden by --metrics)")
+    ap.add_argument("--metrics", default=None, help="Comma-separated metrics to plot, e.g. cum_return,sharpe")
     ap.add_argument("--color-scheme", default="retsharpe")
     ap.add_argument("--center-zero", action="store_true")
     ap.add_argument("--symmetric-zero", action="store_true")
@@ -143,7 +147,8 @@ def main():
         print("说明: 阈值可以输入正数或负数，程序会按符号自动取正/负并比较：")
         print("  '+' → 仅使用 net_flow_usd>0 的样本，触发条件：净爆仓幅度 >= |阈值| (空单爆仓/BUY 主导)")
         print("  '-' → 仅使用 net_flow_usd<0 的样本，触发条件：净爆仓幅度 >= |阈值| (多单爆仓/SELL 主导)")
-        sign_choice = input("阈值符号选择 [+/-/both，默认 +]（+ 表示多单爆仓，- 表示空单爆仓）: ").strip() or "+"
+        # Note: '+'=空单爆仓(BUY 主导), '-'=多单爆仓(SELL 主导)
+        sign_choice = input("阈值符号选择 [+/-/both，默认 +]（+ 表示空单爆仓，- 表示多单爆仓）: ").strip() or "+"
     sign_choice = sign_choice if sign_choice in ['+','-','both'] else '+'
     # Step 2: choose actions per included side (unless 'both')
     on_long_liq = args.on_long_liq
@@ -172,14 +177,15 @@ def main():
     elif sign_choice == '-':
         # 仅空单爆仓侧生效
         on_long_liq = 'none'
-    # Step 3: choose position filter (override legacy decision if provided interactively)
-    pos_inp = input("只做多/只做空/多空都做 [long/short/all，默认 all]（long=仅做多, short=仅做空, all=都做）: ").strip().lower() or 'all'
-    if pos_inp == 'long':
-        only_long, only_short = True, False
-    elif pos_inp == 'short':
-        only_long, only_short = False, True
-    else:
-        only_long, only_short = False, False
+    # Step 3: choose position filter (only ask when position is 'auto')
+    if args.position == 'auto':
+        pos_inp = input("只做多/只做空/多空都做 [long/short/both，默认 both]（long=仅做多, short=仅做空, both=都做）: ").strip().lower() or 'both'
+        if pos_inp == 'long':
+            only_long, only_short = True, False
+        elif pos_inp == 'short':
+            only_long, only_short = False, True
+        else:
+            only_long, only_short = False, False
 
     # thresholds
     if args.threshold_grid:
@@ -276,14 +282,16 @@ def main():
     hold_grid_str = ",".join(str(x) for x in hold_vals)
 
     def build_base_cmd():
+        # Resolve start string: prefer lookback, otherwise days
+        start_str = args.lookback if args.lookback else f"-{int(args.days)}d"
         c = [
             "python3", "-m", "scripts.run_minute_backtest",
-            f"--start=-{int(args.days)}d",
+            f"--start={start_str}",
             "--symbols", ",".join(symbols_list),
             f"--threshold-grid={thr_grid_str}",
             f"--hold-grid={hold_grid_str}",
             "--fees-bps", str(args.fees_bps),
-            "--metric", args.metric,
+            # metrics passed below (prefer --metrics)
             "--color-scheme", args.color_scheme,
             "--fig-w", str(args.fig_w),
             "--fig-h", str(args.fig_h),
@@ -292,6 +300,11 @@ def main():
             "--out", args.out,
             "--plot-symbol", symbols_list[0],
         ]
+        # Prefer multi-metric if provided; otherwise pass single metric; otherwise rely on inner default (cum_return+sharpe)
+        if args.metrics:
+            c += ["--metrics", args.metrics]
+        elif args.metric:
+            c += ["--metric", args.metric]
         if args.debug:
             c.append("--debug")
         if args.center_zero:

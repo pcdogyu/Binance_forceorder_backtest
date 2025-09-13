@@ -131,7 +131,9 @@ def parse_args():
     ap.add_argument("--marker-size", type=int, default=80, help="Marker size for trade entries/exits")
     ap.add_argument("--hold-grid", default=None, help="Comma list of hold minutes, e.g. 5,10,15,20,25,30,45,60")
     ap.add_argument("--threshold-grid", default=None, help="Comma list of thresholds (USD), e.g. 3000,5000,8000,10000")
-    ap.add_argument("--metric", default="cum_return", choices=["cum_return", "sharpe", "max_drawdown", "win_rate"], help="Metric to plot on heatmap when both grids are provided")
+    # Back-compat: --metric keeps working; for multiple, use --metrics
+    ap.add_argument("--metric", default=None, choices=["cum_return", "sharpe", "max_drawdown", "win_rate"], help="Single metric to plot on heatmap (deprecated if --metrics is provided)")
+    ap.add_argument("--metrics", default=None, help="Comma-separated metrics to plot; overrides --metric. Default: cum_return,sharpe")
     ap.add_argument("--topk", type=int, default=10, help="Save Top-K parameter rows by sharpe/cum_return/win_rate after grid run")
     ap.add_argument("--color-scheme", default="diverging", choices=["diverging", "retsharpe"], help="diverging: standard colormap; retsharpe: positive return green→blue by Sharpe, negative return red→purple by Sharpe")
     ap.add_argument("--center-zero", action="store_true", help="Center heatmap colormap at 0 (neg=red, pos=green)")
@@ -140,7 +142,9 @@ def parse_args():
     ap.add_argument("--fig-h", type=float, default=6.0, help="Heatmap figure height in inches")
     ap.add_argument("--xtick-step", type=int, default=0, help="Show every Nth x tick (0=auto)")
     ap.add_argument("--min-active-minutes", type=int, default=1, help="Filter out combos with less than N active minutes before plotting")
-    ap.add_argument("--contrarian", action="store_true", help=">thr short, <-thr long")
+    # Default behavior: contrarian mapping (正侧开空，负侧开多)
+    ap.add_argument("--contrarian", action="store_true", default=True, help=">thr short, <-thr long (default on)")
+    ap.add_argument("--no-contrarian", action="store_false", dest="contrarian", help="Disable contrarian mapping (顺势：>thr long, <thr short)")
     ap.add_argument("--progress", action="store_true", help="Print per-combination progress and save partial results")
     ap.add_argument("--tz-label", default="UTC+8", help="Timezone label to annotate on plot titles, e.g., UTC+8")
     ap.add_argument("--tz", default="Asia/Shanghai", help="Timezone for plotting (e.g., Asia/Shanghai for UTC+8)")
@@ -231,7 +235,12 @@ def main():
             common += [f"--hold-grid={args.hold_grid}"]
         if not args.threshold_grid and not args.hold_grid:
             common += ["--threshold", str(args.threshold), "--hold-min", str(args.hold_min)]
-        common += ["--fees-bps", str(args.fees_bps), "--metric", args.metric, "--color-scheme", args.color_scheme,
+        common += ["--fees-bps", str(args.fees_bps)]
+        if getattr(args, 'metrics', None):
+            common += ["--metrics", args.metrics]
+        elif getattr(args, 'metric', None):
+            common += ["--metric", args.metric]
+        common += ["--color-scheme", args.color_scheme,
                    "--fig-w", str(args.fig_w), "--fig-h", str(args.fig_h), "--xtick-step", str(args.xtick_step),
                    "--min-active-minutes", str(args.min_active_minutes), "--out", args.out, "--plot-symbol", args.plot_symbol,
                    "--plot-kind", args.plot_kind, "--price-alpha", str(args.price_alpha), "--marker-size", str(args.marker_size),
@@ -346,120 +355,157 @@ def main():
             plot_df['thr_disp'] = plot_df.get('threshold', 0)
 
         plot_df.to_csv(os.path.join(args.out, f'bt_stats_intraday_heatmap_filtered_{name_tag}.csv'), index=False)
-        mat = plot_df.pivot_table(index='thr_disp', columns='hold_min', values=args.metric, aggfunc='mean')
-        # Y 轴方向与排序（按你的要求）：
-        #  - 多单爆仓(SELL，'-')：使用正阈值，最小在最下面 → 升序 + origin='lower'
-        #  - 空单爆仓(BUY，'+')：使用负阈值，最大的(接近0)在最上 → 降序 + origin='upper'
-        if getattr(args, 'threshold_sign', 'both') == '-':
-            mat = mat.sort_index(ascending=True)
-            img_origin = 'lower'
-        elif getattr(args, 'threshold_sign', 'both') == '+':
-            mat = mat.sort_index(ascending=False)
-            img_origin = 'upper'
+        # Decide which metrics to plot: --metrics overrides --metric; default both
+        if getattr(args, 'metrics', None):
+            metrics_to_plot = [m.strip() for m in str(args.metrics).split(',') if m.strip()]
+        elif getattr(args, 'metric', None):
+            metrics_to_plot = [args.metric]
         else:
-            mat = mat.sort_index(ascending=True)
-            img_origin = 'lower'
-        mat = mat.sort_index(axis=1)
-        _dbg(f"Heatmap matrix prepared. shape={mat.shape}, metric={args.metric}")
+            metrics_to_plot = ['cum_return', 'sharpe']
+
+        # Determine Y-axis origin and sort order once
+        sign_sel = getattr(args, 'threshold_sign', 'both')
+        img_origin = 'lower' if sign_sel != '+' else 'upper'
+
         import numpy as np
         import matplotlib.pyplot as plt
         from matplotlib.colors import TwoSlopeNorm, Normalize, LinearSegmentedColormap
-        fig, ax = plt.subplots(figsize=(args.fig_w, args.fig_h))
-        data = np.array(mat.values, dtype=float)
-        # Build a custom diverging colormap for returns:
-        # negatives: red→purple, positives: green→blue
+        # Unified diverging colormap
         import numpy as _np
-        _neg_map = LinearSegmentedColormap.from_list('neg_ret', ['#e74c3c', '#6a0dad'])
+        # Negative side: near 0 red, far negative purple (reverse order)
+        _neg_map = LinearSegmentedColormap.from_list('neg_ret', ['#6a0dad', '#e74c3c'])
         _pos_map = LinearSegmentedColormap.from_list('pos_ret', ['#2ecc71', '#1f77b4'])
         _neg_colors = _neg_map(_np.linspace(0, 1, 128))
         _pos_colors = _pos_map(_np.linspace(0, 1, 128))
         _ret_cmap = LinearSegmentedColormap.from_list('ret_posneg', _np.vstack([_neg_colors, _pos_colors]))
-        if args.color_scheme == 'retsharpe' and args.metric == 'sharpe':
-            # 根据 Sharpe 正负着色：正 → 绿色→蓝色，负 → 红色→紫色
-            sharpe = data
-            pos_mask = np.isfinite(sharpe) & (sharpe > 0)
-            neg_mask = np.isfinite(sharpe) & (sharpe < 0)
-            pos_max = float(np.nanmax(sharpe[pos_mask])) if np.any(pos_mask) else 0.0
-            neg_min = float(np.nanmin(sharpe[neg_mask])) if np.any(neg_mask) else 0.0  # 最小值为负
-            score = np.zeros_like(sharpe, dtype=float)
-            if pos_max > 0:
-                score[pos_mask] = np.clip(sharpe[pos_mask] / pos_max, 0.0, 1.0)
-            if neg_min < 0:
-                score[neg_mask] = -np.clip((-sharpe[neg_mask]) / abs(neg_min), 0.0, 1.0)
 
-            im = ax.imshow(score, aspect='auto', origin=img_origin, cmap=_ret_cmap, vmin=-1, vmax=1)
-        elif args.metric == 'cum_return':
-            # Use requested color scheme for cumulative returns.
-            vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
-            vmax = float(np.nanmax(data)) if np.isfinite(data).any() else 1.0
-            if not np.isfinite(vmin):
-                vmin = -1.0
-            if not np.isfinite(vmax):
-                vmax = 1.0
-            if args.center_zero:
+        # Iterate each requested metric and render a separate heatmap
+        for _metric in metrics_to_plot:
+            mat = plot_df.pivot_table(index='thr_disp', columns='hold_min', values=_metric, aggfunc='mean')
+            # Sort index/columns as per sign convention
+            if sign_sel == '-':
+                mat = mat.sort_index(ascending=True)
+            elif sign_sel == '+':
+                mat = mat.sort_index(ascending=False)
+            else:
+                mat = mat.sort_index(ascending=True)
+            mat = mat.sort_index(axis=1)
+            _dbg(f"Heatmap matrix prepared. shape={mat.shape}, metric={_metric}")
+
+            fig, ax = plt.subplots(figsize=(args.fig_w, args.fig_h))
+            data = np.array(mat.values, dtype=float)
+
+            if args.color_scheme == 'retsharpe' and _metric == 'sharpe':
+                # 根据 Sharpe 正负着色：正 → 绿色→蓝色，负 → 红色→紫色
+                sharpe = data
+                pos_mask = np.isfinite(sharpe) & (sharpe > 0)
+                neg_mask = np.isfinite(sharpe) & (sharpe < 0)
+                pos_max = float(np.nanmax(sharpe[pos_mask])) if np.any(pos_mask) else 0.0
+                neg_min = float(np.nanmin(sharpe[neg_mask])) if np.any(neg_mask) else 0.0  # 最小值为负
+                score = np.zeros_like(sharpe, dtype=float)
+                if pos_max > 0:
+                    score[pos_mask] = np.clip(sharpe[pos_mask] / pos_max, 0.0, 1.0)
+                if neg_min < 0:
+                    score[neg_mask] = -np.clip((-sharpe[neg_mask]) / abs(neg_min), 0.0, 1.0)
+                im = ax.imshow(score, aspect='auto', origin=img_origin, cmap=_ret_cmap, vmin=-1, vmax=1)
+            elif _metric == 'cum_return':
+                # Always center cumulative return at 0 with symmetric bounds using the unified map
+                vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
+                vmax = float(np.nanmax(data)) if np.isfinite(data).any() else 1.0
+                if not np.isfinite(vmin):
+                    vmin = -1.0
+                if not np.isfinite(vmax):
+                    vmax = 1.0
+                bound = max(abs(vmin), abs(vmax))
+                if bound == 0:
+                    bound = 1e-9
+                vmin, vmax = -bound, bound
+                norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, norm=norm)
+            elif _metric == 'sharpe':
+                # 0-centered symmetric colors using unified map
+                vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
+                vmax = float(np.nanmax(data)) if np.isfinite(data).any() else 1.0
+                if not np.isfinite(vmin):
+                    vmin = -1.0
+                if not np.isfinite(vmax):
+                    vmax = 1.0
+                bound = max(abs(vmin), abs(vmax))
+                if bound == 0:
+                    bound = 1e-9
+                vmin, vmax = -bound, bound
+                norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, norm=norm)
+            elif _metric == 'max_drawdown':
+                # Typically <=0; still symmetric around 0
+                vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
+                vmax = float(np.nanmax(data)) if np.isfinite(data).any() else 0.0
+                if not np.isfinite(vmin):
+                    vmin = -1.0
+                if not np.isfinite(vmax):
+                    vmax = 0.0
+                bound = max(abs(vmin), abs(vmax))
+                if bound == 0:
+                    bound = 1e-9
+                vmin, vmax = -bound, bound
+                norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, norm=norm)
+            elif _metric == 'win_rate':
+                # In [0,1]; center at 0.5
+                vmin, vmax = 0.0, 1.0
+                norm = TwoSlopeNorm(vmin=vmin, vcenter=0.5, vmax=vmax)
+                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, norm=norm)
+            elif args.center_zero:
+                # Generic center-at-zero handling
+                vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
+                vmax = float(np.nanmax(data)) if np.isfinite(data).any() else 1.0
+                if not np.isfinite(vmin):
+                    vmin = -1.0
+                if not np.isfinite(vmax):
+                    vmax = 1.0
                 if args.symmetric_zero:
                     bound = max(abs(vmin), abs(vmax))
                     vmin, vmax = -bound, bound
                 if vmin == vmax:
-                    vmin = min(vmin, 0.0) - 1e-9
-                    vmax = max(vmax, 0.0) + 1e-9
-                norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
-                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, norm=norm)
+                    vmin = min(vmin, 0.0)
+                    vmax = max(vmax, 0.0)
+                    if vmin == vmax:
+                        vmin -= 1e-9
+                        vmax += 1e-9
+                    im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, vmin=vmin, vmax=vmax)
+                elif vmin < 0.0 < vmax:
+                    norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+                    im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, norm=norm)
+                else:
+                    if vmin >= 0:
+                        vmin = 0.0
+                    if vmax <= 0:
+                        vmax = 0.0
+                    if vmin == vmax:
+                        vmin -= 1e-9
+                        vmax += 1e-9
+                    im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap, vmin=vmin, vmax=vmax)
             else:
                 im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=_ret_cmap)
-        elif args.center_zero:
-            # Robust center-at-zero handling: if data are all >=0 or <=0, anchor the missing side at 0
-            vmin = float(np.nanmin(data)) if np.isfinite(data).any() else -1.0
-            vmax = float(np.nanmax(data)) if np.isfinite(data).any() else 1.0
-            if not np.isfinite(vmin):
-                vmin = -1.0
-            if not np.isfinite(vmax):
-                vmax = 1.0
-            if args.symmetric_zero:
-                bound = max(abs(vmin), abs(vmax))
-                vmin, vmax = -bound, bound
-            if vmin == vmax:
-                # Degenerate case: single value; ensure a tiny span around zero
-                vmin = min(vmin, 0.0)
-                vmax = max(vmax, 0.0)
-                if vmin == vmax:
-                    vmin -= 1e-9
-                    vmax += 1e-9
-                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=('RdYlGn' if args.metric != 'cum_return' else _ret_cmap), vmin=vmin, vmax=vmax)
-            elif vmin < 0.0 < vmax:
-                norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
-                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=('RdYlGn' if args.metric != 'cum_return' else _ret_cmap), norm=norm)
-            else:
-                # All non-negative or all non-positive
-                if vmin >= 0:
-                    vmin = 0.0
-                if vmax <= 0:
-                    vmax = 0.0
-                if vmin == vmax:
-                    vmin -= 1e-9
-                    vmax += 1e-9
-                im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=('RdYlGn' if args.metric != 'cum_return' else _ret_cmap), vmin=vmin, vmax=vmax)
-        else:
-            im = ax.imshow(data, aspect='auto', origin=img_origin, cmap=('RdYlGn' if args.metric != 'cum_return' else _ret_cmap))
-        # X ticks (hold_min) with optional thinning and rotation
-        x_all = list(mat.columns)
-        step = args.xtick_step if args.xtick_step and args.xtick_step > 0 else max(1, int(len(x_all) / 20))
-        xticks = list(range(0, len(x_all), step))
-        ax.set_xticks(xticks)
-        ax.set_xticklabels([x_all[i] for i in xticks], rotation=45, ha='right')
-        ax.set_yticks(range(len(mat.index)))
-        ax.set_yticklabels(mat.index)
-        ax.set_xlabel('hold_min')
-        ax.set_ylabel('threshold_usd')
-        ax.set_title(f'Heatmap: {args.metric} [{args.tz_label}]')
-        cbar = fig.colorbar(im, ax=ax)
-        cbar.ax.set_ylabel(args.metric)
-        fig.tight_layout()
-        fig.savefig(os.path.join(args.out, f'heatmap_{args.metric}_{name_tag}.png'))
-        plt.close(fig)
-        # Also save the pivot matrix
-        mat.to_csv(os.path.join(args.out, f'heatmap_{args.metric}_{name_tag}.csv'))
-        _log('Saved heatmap and grid metrics to ' + args.out)
+
+            # X/Y ticks and labels
+            x_all = list(mat.columns)
+            step = args.xtick_step if args.xtick_step and args.xtick_step > 0 else max(1, int(len(x_all) / 20))
+            xticks = list(range(0, len(x_all), step))
+            ax.set_xticks(xticks)
+            ax.set_xticklabels([x_all[i] for i in xticks], rotation=45, ha='right')
+            ax.set_yticks(range(len(mat.index)))
+            ax.set_yticklabels(mat.index)
+            ax.set_xlabel('hold_min')
+            ax.set_ylabel('threshold_usd')
+            ax.set_title(f'Heatmap: {_metric} [{args.tz_label}]')
+            cbar = fig.colorbar(im, ax=ax)
+            cbar.ax.set_ylabel(_metric)
+            fig.tight_layout()
+            fig.savefig(os.path.join(args.out, f'heatmap_{_metric}_{name_tag}.png'))
+            plt.close(fig)
+            mat.to_csv(os.path.join(args.out, f'heatmap_{_metric}_{name_tag}.csv'))
+            _log('Saved heatmap and grid metrics to ' + args.out)
 
         # --- Auto Top-K export ---
         try:
@@ -513,12 +559,17 @@ def main():
                     matz = matz.sort_index(axis=1)
                     import numpy as _np
                     import matplotlib.pyplot as _plt
-                    from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm
+                    from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm, LinearSegmentedColormap as _LSC
                     z = _np.array(matz.values, dtype=float)
                     vmax = float(_np.nanmax(_np.abs(z))) if _np.isfinite(z).any() else 1.0
                     vmin = -vmax
                     figz, axz = _plt.subplots(figsize=(8,6))
-                    imz = axz.imshow(z, aspect='auto', origin=img_origin, cmap='RdYlGn', norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
+                    # Unified diverging cmap: negative red→purple, positive green→blue
+                    _neg = _LSC.from_list('neg', ['#6a0dad', '#e74c3c'])
+                    _pos = _LSC.from_list('pos', ['#2ecc71', '#1f77b4'])
+                    _negc = _neg(_np.linspace(0,1,128)); _posc = _pos(_np.linspace(0,1,128))
+                    _ret_map_local = _LSC.from_list('ret_posneg', _np.vstack([_negc, _posc]))
+                    imz = axz.imshow(z, aspect='auto', origin=img_origin, cmap=_ret_map_local, norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
                     axz.set_xticks(range(len(matz.columns)))
                     axz.set_xticklabels(matz.columns, rotation=45, ha='right')
                     axz.set_yticks(range(len(matz.index)))
@@ -565,12 +616,16 @@ def main():
                     mat5 = mat5.sort_index(axis=1)
                     import numpy as _np
                     import matplotlib.pyplot as _plt
-                    from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm
+                    from matplotlib.colors import TwoSlopeNorm as _TwoSlopeNorm, LinearSegmentedColormap as _LSC
                     z = _np.array(mat5.values, dtype=float)
                     vmax = float(_np.nanmax(_np.abs(z))) if _np.isfinite(z).any() else 1.0
                     vmin = -vmax
                     fig5, ax5 = _plt.subplots(figsize=(9,7))
-                    im5 = ax5.imshow(z, aspect='auto', origin=img_origin, cmap='RdYlGn', norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
+                    _neg = _LSC.from_list('neg', ['#6a0dad', '#e74c3c'])
+                    _pos = _LSC.from_list('pos', ['#2ecc71', '#1f77b4'])
+                    _negc = _neg(_np.linspace(0,1,128)); _posc = _pos(_np.linspace(0,1,128))
+                    _ret_map_local = _LSC.from_list('ret_posneg', _np.vstack([_negc, _posc]))
+                    im5 = ax5.imshow(z, aspect='auto', origin=img_origin, cmap=_ret_map_local, norm=_TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
                     ax5.set_xticks(range(len(mat5.columns)))
                     ax5.set_xticklabels(mat5.columns, rotation=45, ha='right')
                     ax5.set_yticks(range(len(mat5.index)))

@@ -19,7 +19,7 @@ def parse_args():
     ap.add_argument("--min-active-minutes", type=int, default=0, help="Drop rows with active_minutes < N if column exists")
     ap.add_argument("--stable", action="store_true", help="Compute neighbor-smoothed sharpe and rank by it")
     ap.add_argument("--neighbor-hold", type=int, default=15, help="Hold_min neighborhood half-width (e.g., +/-15 minutes)")
-    ap.add_argument("--neighbor-thr-pct", type=float, default=0.10, help="Threshold neighborhood relative width (e.g., 0.10 = +/-10%)")
+    ap.add_argument("--neighbor-thr-pct", type=float, default=0.10, help="Threshold neighborhood relative width (e.g., 0.10 = +/-10%%)")
     # Optional: rerun best
     ap.add_argument("--run-best", action="store_true", help="Run single backtest with Top1 and generate trades plot")
     ap.add_argument("--start", default=None, help="Start for rerun (e.g., -30d)")
@@ -40,6 +40,7 @@ def parse_args():
     ap.add_argument("--fig-w", type=float, default=8.0)
     ap.add_argument("--fig-h", type=float, default=6.0)
     ap.add_argument("--retsharpe-heatmap", action="store_true", help="Also render a heatmap where color encodes return sign (pos green→blue, neg red→purple) and magnitude encodes Sharpe")
+    ap.add_argument("--cumret-heatmap", action="store_true", help="Render a full-grid cumulative return heatmap with 0-centered colors")
     return ap.parse_args()
 
 
@@ -57,6 +58,34 @@ def load_grid(path: str) -> pd.DataFrame:
         if c not in df.columns:
             raise ValueError(f"Missing expected column '{c}' in grid CSV")
     return df
+
+
+def _infer_tags_from_path(input_path: str, out_dir: str):
+    """Infer coinpair, side label (中文), and action (long/short/both) from
+    either the input CSV filename or the output directory name.
+
+    Returns (coin, side_label, act). Falls back to ("unknown","双侧爆仓","both").
+    """
+    import re
+    coin = "unknown"; side = "双侧爆仓"; act = "both"
+    try:
+        base = os.path.basename(input_path)
+        m = re.match(r"bt_stats_intraday_heatmap_raw_([^_]+)_(多单爆仓|空单爆仓|双侧爆仓)_(long|short|both)_\\d{8}_\\d{4}\\.csv$", base)
+        if m:
+            coin, side, act = m.group(1), m.group(2), m.group(3)
+            return coin, side, act
+    except Exception:
+        pass
+    try:
+        d = os.path.basename(out_dir.rstrip(os.sep))
+        if d.startswith('output_'):
+            d = d[len('output_'):]
+        m2 = re.match(r"([^_]+)_(多单爆仓|空单爆仓|双侧爆仓)_(long|short|both)_\\d{8}_\\d{4}$", d)
+        if m2:
+            coin, side, act = m2.group(1), m2.group(2), m2.group(3)
+    except Exception:
+        pass
+    return coin, side, act
 
 
 def make_summary(df: pd.DataFrame, topk: int) -> str:
@@ -190,8 +219,14 @@ def main():
             # symmetric 0-centered color
             vmax = float(np.nanmax(np.abs(data))) if np.isfinite(data).any() else 1.0
             vmin = -vmax
+            from matplotlib.colors import LinearSegmentedColormap
+            # Use unified diverging map: negative red→purple (near 0 red), positive green→blue
+            _neg = LinearSegmentedColormap.from_list('neg', ['#6a0dad', '#e74c3c'])
+            _pos = LinearSegmentedColormap.from_list('pos', ['#2ecc71', '#1f77b4'])
+            _negc = _neg(np.linspace(0,1,128)); _posc = _pos(np.linspace(0,1,128))
+            _ret_map = LinearSegmentedColormap.from_list('ret_posneg', np.vstack([_negc, _posc]))
             fig, ax = plt.subplots(figsize=(args.fig_w, args.fig_h))
-            im = ax.imshow(data, aspect='auto', origin='lower', cmap='RdYlGn', norm=TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
+            im = ax.imshow(data, aspect='auto', origin='lower', cmap=_ret_map, norm=TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
             ax.set_xticks(range(len(mat.columns)))
             ax.set_xticklabels(mat.columns, rotation=45, ha='right')
             ax.set_yticks(range(len(mat.index)))
@@ -221,7 +256,7 @@ def main():
                 if neg_min < 0:
                     score[neg_mask] = -np.clip((-sharpe[neg_mask]) / abs(neg_min), 0.0, 1.0)
                 from matplotlib.colors import LinearSegmentedColormap
-                neg_cmap = LinearSegmentedColormap.from_list('neg', ['#e74c3c', '#6a0dad'])
+                neg_cmap = LinearSegmentedColormap.from_list('neg', ['#6a0dad', '#e74c3c'])
                 pos_cmap = LinearSegmentedColormap.from_list('pos', ['#2ecc71', '#1f77b4'])
                 neg_colors = neg_cmap(np.linspace(0,1,128))
                 pos_colors = pos_cmap(np.linspace(0,1,128))
@@ -256,7 +291,7 @@ def main():
         if neg_min < 0:
             score[neg_mask] = -np.clip((-svals[neg_mask]) / abs(neg_min), 0.0, 1.0)
         from matplotlib.colors import LinearSegmentedColormap
-        neg_cmap = LinearSegmentedColormap.from_list('neg', ['#e74c3c', '#6a0dad'])
+        neg_cmap = LinearSegmentedColormap.from_list('neg', ['#6a0dad', '#e74c3c'])
         pos_cmap = LinearSegmentedColormap.from_list('pos', ['#2ecc71', '#1f77b4'])
         neg_colors = neg_cmap(np.linspace(0,1,128))
         pos_colors = pos_cmap(np.linspace(0,1,128))
@@ -275,6 +310,42 @@ def main():
         fig3.savefig(os.path.join(out_dir, 'heatmap_sharpe_retsharpe.png'))
         pd.DataFrame(score, index=mat_s.index, columns=mat_s.columns).to_csv(os.path.join(out_dir, 'heatmap_sharpe_retsharpe_score.csv'))
         plt.close(fig3)
+
+    # Full-grid cumulative return heatmap (optional)
+    if args.cumret_heatmap and not df_f.empty and {'cum_return','threshold','hold_min'}.issubset(df_f.columns):
+        mat_cr = df_f.pivot_table(index='threshold', columns='hold_min', values='cum_return', aggfunc='mean')
+        mat_cr = mat_cr.sort_index().sort_index(axis=1)
+        data = mat_cr.values.astype(float)
+        if np.isfinite(data).any():
+            vmax = float(np.nanmax(np.abs(data)))
+            vmin = -vmax
+        else:
+            vmax = 1.0; vmin = -1.0
+        # Custom diverging colormap: negative red→purple (near 0 red), positive green→blue
+        from matplotlib.colors import LinearSegmentedColormap
+        neg_cmap = LinearSegmentedColormap.from_list('neg_ret', ['#6a0dad', '#e74c3c'])
+        pos_cmap = LinearSegmentedColormap.from_list('pos_ret', ['#2ecc71', '#1f77b4'])
+        neg_colors = neg_cmap(np.linspace(0, 1, 128))
+        pos_colors = pos_cmap(np.linspace(0, 1, 128))
+        ret_cmap = LinearSegmentedColormap.from_list('ret_posneg', np.vstack([neg_colors, pos_colors]))
+        fig4, ax4 = plt.subplots(figsize=(args.fig_w, args.fig_h))
+        im4 = ax4.imshow(data, aspect='auto', origin='lower', cmap=ret_cmap, norm=TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax))
+        ax4.set_xticks(range(len(mat_cr.columns)))
+        ax4.set_xticklabels(mat_cr.columns, rotation=45, ha='right')
+        ax4.set_yticks(range(len(mat_cr.index)))
+        ax4.set_yticklabels(mat_cr.index)
+        ax4.set_xlabel('hold_min')
+        ax4.set_ylabel('threshold_usd')
+        ax4.set_title('Cumulative Return (full, 0-centered)')
+        fig4.colorbar(im4, ax=ax4).ax.set_ylabel('cum_return')
+        fig4.tight_layout()
+        # Build requested filename: heatmap__cum_return_<coin>_<多单爆仓|空单爆仓>_<long|short>.(png|csv)
+        coin, side, act = _infer_tags_from_path(args.input, out_dir)
+        fname_png = f"heatmap__cum_return_{coin}_{side}_{act}.png"
+        fname_csv = f"heatmap__cum_return_{coin}_{side}_{act}.csv"
+        fig4.savefig(os.path.join(out_dir, fname_png))
+        mat_cr.to_csv(os.path.join(out_dir, fname_csv))
+        plt.close(fig4)
 
 
 if __name__ == "__main__":
